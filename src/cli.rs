@@ -164,6 +164,10 @@ pub struct DiscoverArgs {
     #[arg(long)]
     pub all: bool,
 
+    /// Enrich from this Herdr session without requiring inherited Herdr context (2s timeout)
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub herdr_session: Option<String>,
+
     /// Print the complete assignments as JSON
     #[arg(long)]
     pub json: bool,

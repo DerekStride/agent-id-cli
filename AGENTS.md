@@ -62,8 +62,15 @@ Lists non-stopped assignments by `updated_at`, newest first. Use `--all` to incl
 --recent HOURS      Only records updated within this many hours
 --realm NAME        Only records in this realm
 --all              Include stopped assignments
+--herdr-session NAME Query one explicit Herdr session without inherited Herdr context
 --json              Print the complete assignments and available runtime projections as JSON
 ```
+
+`--herdr-session NAME` opts into Herdr discovery outside a pane and overrides the inherited socket target. It invokes `herdr --session NAME api snapshot`; without the flag, ambient discovery still requires `HERDR_ENV=1` and `HERDR_SOCKET_PATH`. Successful Herdr discovery includes only matched non-stopped assignments unless `--all` is set.
+
+Snapshot subprocess and output waits share a two-second deadline; unavailable, malformed, oversized, or timed-out snapshots fall back to registry results with a warning on stderr, leaving stdout JSON clean. Captured output is limited to 16 MiB for stdout and 64 KiB for stderr.
+
+The JSON schema is unchanged: `runtime.state` and location `agent_status` preserve raw Herdr values (including `done`, whose normalized top-level state is `unknown`). Only one explicit session is supported, so all runtime locations belong to that caller-selected target. Runtime overlays are never persisted.
 
 ### `agent-id prune`
 

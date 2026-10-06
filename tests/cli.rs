@@ -514,6 +514,8 @@ fn prime_json_contains_the_agent_workflow_and_command_contract() {
     assert!(documentation.contains("agent-id current --json"));
     assert!(documentation.contains("agent-id discover"));
     assert!(documentation.contains("--all"));
+    assert!(documentation.contains("--herdr-session NAME"));
+    assert!(documentation.contains("two-second deadline"));
     assert!(documentation.contains("--state VALUE"));
     assert!(documentation.contains("--extension OWNER=JSON"));
     assert!(documentation.contains("Inside Herdr"));
@@ -533,6 +535,8 @@ fn discover_help_contains_neighbor_guardrails() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("Do not contact arbitrary agents"), "{help}");
     assert!(help.contains("explicit recipient"), "{help}");
+    assert!(help.contains("--herdr-session <NAME>"), "{help}");
+    assert!(help.contains("2s timeout"), "{help}");
 }
 
 #[test]
@@ -700,6 +704,36 @@ JSON
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains("herdr:working pane:w1:p1 workspace:agent-id"));
 
+    let targeted = command(&root)
+        .env("HERDR_BIN_PATH", &herdr)
+        .args([
+            "discover",
+            "--herdr-session",
+            "default",
+            "--all",
+            "--limit",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(targeted.status.success(), "{targeted:?}");
+    assert!(targeted.stderr.is_empty(), "{targeted:?}");
+    let records: Value = serde_json::from_slice(&targeted.stdout).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 2);
+    let matched = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["session_id"] == "runtime-session")
+        .unwrap();
+    assert_eq!(matched["runtime"]["locations"][0]["pane_id"], "w1:p1");
+    assert_eq!(matched["runtime"]["locations"][0]["tab_label"], "agents");
+    assert_eq!(
+        matched["runtime"]["locations"][0]["worktree"]["checkout_path"],
+        "/work/agent-id"
+    );
+
     let lookup = command(&root)
         .args(["lookup", "runtime-session", "--json"])
         .output()
@@ -729,6 +763,274 @@ JSON
     assert!(String::from_utf8(degraded.stderr)
         .unwrap()
         .contains("unable to enrich discover from Herdr"));
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_targets_explicit_herdr_session_and_preserves_raw_runtime() {
+    let root = TempDir::new().unwrap();
+    for session_id in ["id-runtime", "unmatched", "stopped"] {
+        let registered = command(&root)
+            .args(["register", session_id])
+            .output()
+            .unwrap();
+        assert!(registered.status.success(), "{registered:?}");
+    }
+    for session_id in ["id-runtime", "stopped"] {
+        let annotated = command(&root)
+            .args(["annotate", session_id, "--state", "stopped"])
+            .output()
+            .unwrap();
+        assert!(annotated.status.success(), "{annotated:?}");
+    }
+    // No assignment has session-file metadata: explicit ID joins must still run.
+    let record_path = root.path().join("by-session/id-runtime.json");
+    let persisted = fs::read(&record_path).unwrap();
+    let herdr = root.path().join("fake-herdr");
+    let snapshot = serde_json::json!({
+        "result": { "snapshot": {
+            "agents": [{
+                "agent": "pi",
+                "agent_session": {
+                    "agent": "pi", "kind": "id", "source": "herdr:pi", "value": "id-runtime"
+                },
+                "agent_status": "done", "pane_id": "w1:p1", "tab_id": "w1:t1",
+                "workspace_id": "w1", "cwd": "/work", "foreground_cwd": "/work/current"
+            }],
+            "tabs": [{ "tab_id": "w1:t1", "label": "agents" }],
+            "workspaces": [{ "workspace_id": "w1", "label": "project" }],
+            // More than a pipe buffer: both streams must be drained while waiting.
+            "padding": "x".repeat(256 * 1024)
+        }}
+    });
+    executable(
+        &herdr,
+        &format!(
+            "#!/bin/sh\n[ \"$#\" -eq 4 ] && [ \"$1\" = --session ] && [ \"$2\" = 'gui target' ] && [ \"$3\" = api ] && [ \"$4\" = snapshot ] || exit 90\n[ -z \"${{HERDR_SOCKET_PATH+x}}\" ] || exit 91\ncat <<'JSON'\n{snapshot}\nJSON\n"
+        ),
+    );
+
+    for inherited_context in [false, true] {
+        let mut discover = command(&root);
+        discover.env("HERDR_BIN_PATH", &herdr);
+        if inherited_context {
+            discover
+                .env("HERDR_ENV", "1")
+                .env("HERDR_SOCKET_PATH", "/tmp/wrong-herdr.sock");
+        }
+        let output = discover
+            .args([
+                "discover",
+                "--herdr-session",
+                "gui target",
+                "--limit",
+                "0",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["session_id"], "id-runtime");
+        assert_eq!(records[0]["state"]["value"], "unknown");
+        let runtime = &records[0]["runtime"];
+        assert_eq!(runtime["provider"], "herdr");
+        assert_eq!(runtime["state"], "done");
+        assert!(runtime["observed_at"].is_string());
+        let location = &runtime["locations"][0];
+        assert_eq!(location["agent_status"], "done");
+        assert_eq!(location["pane_id"], "w1:p1");
+        assert_eq!(location["tab_id"], "w1:t1");
+        assert_eq!(location["workspace_id"], "w1");
+        assert_eq!(location["tab_label"], "agents");
+        assert_eq!(location["workspace_label"], "project");
+        assert_eq!(location["cwd"], "/work");
+        assert_eq!(location["foreground_cwd"], "/work/current");
+    }
+
+    let output = command(&root)
+        .env("HERDR_BIN_PATH", &herdr)
+        .args([
+            "discover",
+            "--herdr-session",
+            "gui target",
+            "--all",
+            "--limit",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 3);
+    let stopped = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["session_id"] == "stopped")
+        .unwrap();
+    assert_eq!(stopped["state"]["value"], "stopped");
+    assert!(stopped.get("runtime").is_none());
+    assert_eq!(fs::read(&record_path).unwrap(), persisted);
+
+    // Without opt-in or ambient context, even a configured binary is not run.
+    let output = command(&root)
+        .env("HERDR_BIN_PATH", &herdr)
+        .args(["discover", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["session_id"], "unmatched");
+    assert!(records[0].get("runtime").is_none());
+
+    // A valid empty snapshot is not an unavailable backend: no registry fallback.
+    executable(
+        &herdr,
+        "#!/bin/sh\nprintf '%s' '{\"result\":{\"snapshot\":{\"agents\":[],\"tabs\":[],\"workspaces\":[]}}}'\n",
+    );
+    let output = command(&root)
+        .env("HERDR_BIN_PATH", &herdr)
+        .args(["discover", "--herdr-session", "default", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(records.as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_herdr_failures_fall_back_to_clean_registry_json() {
+    let root = TempDir::new().unwrap();
+    let registered = command(&root)
+        .args(["register", "fallback"])
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{registered:?}");
+    let annotated = command(&root)
+        .args(["annotate", "fallback", "--state", "idle"])
+        .output()
+        .unwrap();
+    assert!(annotated.status.success(), "{annotated:?}");
+    let herdr = root.path().join("fake-herdr");
+    for (script, expected_error) in [
+        (None, "run Herdr session snapshot"),
+        (
+            Some("#!/bin/sh\nprintf 'unavailable\\n' >&2\nexit 1\n"),
+            "unavailable",
+        ),
+        (
+            Some("#!/bin/sh\nprintf 'not json'\n"),
+            "parse Herdr session snapshot",
+        ),
+        (
+            Some("#!/bin/sh\nprintf '{\"result\":{}}'\n"),
+            "parse Herdr session snapshot",
+        ),
+        (
+            Some("#!/bin/sh\nhead -c 65537 /dev/zero >&2\n"),
+            "output exceeds 65536 bytes",
+        ),
+        (
+            Some("#!/bin/sh\nhead -c 16777217 /dev/zero\n"),
+            "output exceeds 16777216 bytes",
+        ),
+    ] {
+        if let Some(script) = script {
+            executable(&herdr, script);
+        }
+        let output = command(&root)
+            .env("HERDR_BIN_PATH", &herdr)
+            .args(["discover", "--herdr-session", "default", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["session_id"], "fallback");
+        assert_eq!(records[0]["state"]["value"], "idle");
+        assert!(records[0].get("runtime").is_none());
+        let warning = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            warning.contains("unable to enrich discover from Herdr"),
+            "{warning}"
+        );
+        assert!(warning.contains(expected_error), "{warning}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_herdr_timeout_bounds_child_and_inherited_pipe_waits() {
+    use std::time::{Duration, Instant};
+
+    let root = TempDir::new().unwrap();
+    let registered = command(&root)
+        .args(["register", "timeout"])
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{registered:?}");
+    let herdr = root.path().join("fake-herdr");
+    for script in [
+        // The direct child hangs; timeout must kill and reap it.
+        "#!/bin/sh\nprintf '%s' \"$$\" > \"${0}.pid\"\nexec sleep 10\n",
+        // The direct child exits, but a descendant keeps both pipes open.
+        "#!/bin/sh\nsleep 10 &\nprintf '%s' \"$!\" > \"${0}.pid\"\nexit 0\n",
+    ] {
+        executable(&herdr, script);
+        let start = Instant::now();
+        let output = command(&root)
+            .env("HERDR_BIN_PATH", &herdr)
+            .args(["discover", "--herdr-session", "default", "--json"])
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+        let pid = fs::read_to_string(root.path().join("fake-herdr.pid")).unwrap();
+        let alive = Command::new("kill").args(["-0", &pid]).output().unwrap();
+        if alive.status.success() {
+            // Clean up the intentionally detached fixture descendant.
+            Command::new("kill").arg(&pid).output().unwrap();
+        }
+        if script.contains("exec sleep") {
+            assert!(!alive.status.success(), "timed-out child was not reaped");
+        }
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert!(output.status.success(), "{output:?}");
+        let records: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["session_id"], "timeout");
+        assert!(records[0].get("runtime").is_none());
+        let warning = String::from_utf8(output.stderr).unwrap();
+        assert!(warning.contains("timed out after 2000 ms"), "{warning}");
+    }
+}
+
+#[test]
+fn explicit_herdr_target_requires_one_nonempty_name() {
+    let root = TempDir::new().unwrap();
+    for args in [
+        vec!["discover", "--herdr-session", ""],
+        vec!["discover", "--herdr-session"],
+        vec![
+            "discover",
+            "--herdr-session",
+            "one",
+            "--herdr-session",
+            "two",
+        ],
+    ] {
+        let output = command(&root).args(args).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
 }
 
 #[test]

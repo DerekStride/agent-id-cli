@@ -1,4 +1,13 @@
-use std::{collections::HashMap, env, ffi::OsString, process::Command};
+use std::{
+    collections::HashMap,
+    env,
+    ffi::OsString,
+    io::Read,
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -10,6 +19,9 @@ use crate::registry::Assignment;
 /// Legacy metadata namespace. The companion extension records the absolute
 /// session file here on every host (OMP and Pi); the name is not a host label.
 const OMP_EXTENSION_OWNER: &str = "omp";
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+const SNAPSHOT_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+const SNAPSHOT_ERROR_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DiscoveredAssignment {
@@ -107,16 +119,19 @@ struct WorkspaceInfo {
 pub fn augment_discovery(
     assignments: Vec<Assignment>,
     include_all: bool,
+    herdr_session: Option<&str>,
 ) -> Vec<DiscoveredAssignment> {
-    if !herdr_environment()
-        || !assignments
-            .iter()
-            .any(|assignment| omp_session_file(assignment).is_some())
+    if assignments.is_empty()
+        || (herdr_session.is_none()
+            && (!herdr_environment()
+                || !assignments
+                    .iter()
+                    .any(|assignment| omp_session_file(assignment).is_some())))
     {
         return base_records(assignments);
     }
 
-    match load_snapshot() {
+    match load_snapshot(herdr_session) {
         Ok(snapshot) => {
             let records = join_snapshot(assignments, snapshot, Utc::now());
             if include_all {
@@ -156,18 +171,81 @@ fn herdr_binary() -> OsString {
         .unwrap_or_else(|| OsString::from("herdr"))
 }
 
-fn load_snapshot() -> Result<Snapshot> {
-    let output = Command::new(herdr_binary())
-        .args(["api", "snapshot"])
-        .output()
-        .context("run `herdr api snapshot`")?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        bail!("`herdr api snapshot` failed: {}", detail.trim());
+fn load_snapshot(session: Option<&str>) -> Result<Snapshot> {
+    let mut command = Command::new(herdr_binary());
+    if let Some(session) = session {
+        command.args(["--session", session]);
+        // Explicit targeting must not depend on the invoking pane's socket.
+        command.env_remove("HERDR_SOCKET_PATH");
     }
-    let response: ApiResponse =
-        serde_json::from_slice(&output.stdout).context("parse Herdr session snapshot")?;
-    Ok(response.result.snapshot)
+    command
+        .args(["api", "snapshot"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+    let mut child = command.spawn().context("run Herdr session snapshot")?;
+    // Drain both pipes concurrently so a large snapshot cannot block the child.
+    let stdout = capture_output(child.stdout.take().unwrap(), SNAPSHOT_OUTPUT_LIMIT);
+    let stderr = capture_output(child.stderr.take().unwrap(), SNAPSHOT_ERROR_LIMIT);
+    let result = (|| {
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .context("wait for Herdr session snapshot")?
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                bail!("Herdr session snapshot timed out after 2000 ms");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let stdout = receive_output(stdout, deadline)?;
+        let stderr = receive_output(stderr, deadline)?;
+        if !status.success() {
+            let detail = String::from_utf8_lossy(&stderr);
+            bail!(
+                "Herdr session snapshot failed ({status}): {}",
+                detail.trim()
+            );
+        }
+        let response: ApiResponse =
+            serde_json::from_slice(&stdout).context("parse Herdr session snapshot")?;
+        Ok(response.result.snapshot)
+    })();
+    if result.is_err() {
+        // Kill and reap the direct child, but never join readers: descendants
+        // may have inherited its pipes and can keep them open after it exits.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn capture_output(reader: impl Read + Send + 'static, limit: u64) -> Receiver<Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = (|| {
+            let mut bytes = Vec::new();
+            reader
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .context("read Herdr session snapshot output")?;
+            if bytes.len() as u64 > limit {
+                bail!("Herdr session snapshot output exceeds {limit} bytes");
+            }
+            Ok(bytes)
+        })();
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn receive_output(receiver: Receiver<Result<Vec<u8>>>, deadline: Instant) -> Result<Vec<u8>> {
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .context("Herdr session snapshot output timed out after 2000 ms")?
 }
 
 fn join_snapshot(
