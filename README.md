@@ -22,6 +22,10 @@ brew install derekstride/tap/agent-id-cli
 cargo install agent-id-cli
 ```
 
+### Linux release binary
+
+Download the archive matching your CPU architecture from [GitHub Releases](https://github.com/DerekStride/agent-id-cli/releases/latest): `aarch64-unknown-linux-gnu` for 64-bit ARM or `x86_64-unknown-linux-gnu` for 64-bit Intel/AMD. Extract it and place `agent-id` on `PATH`.
+
 ### OMP or Pi extension
 
 Install the binary first, then install the extension package from this repository into your host:
