@@ -449,7 +449,7 @@ pub fn execute_register(args: &RegisterArgs) -> Result<()> {
 pub fn execute_lookup(args: &LookupArgs) -> Result<()> {
     let input = resolve_session(args.explicit_input())?;
     let assignment = Registry::from_env()?.lookup(&input)?;
-    print_assignment(&assignment, args.json)
+    print_assignment_with_runtime(assignment, args.json)
 }
 
 pub fn execute_current(args: &CurrentArgs) -> Result<()> {
@@ -651,6 +651,20 @@ fn auto_create_realm(path: &Path) -> Result<String> {
 fn print_assignment(assignment: &Assignment, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(assignment)?);
+    } else {
+        println!("{}", assignment.name);
+    }
+    Ok(())
+}
+
+fn print_assignment_with_runtime(assignment: Assignment, json: bool) -> Result<()> {
+    if json {
+        let herdr = crate::herdr::augment_discovery(vec![assignment], true, None);
+        let mut records = crate::rex::augment_discovery(herdr, true);
+        let record = records
+            .pop()
+            .expect("runtime enrichment preserves the requested assignment");
+        println!("{}", serde_json::to_string_pretty(&record)?);
     } else {
         println!("{}", assignment.name);
     }
