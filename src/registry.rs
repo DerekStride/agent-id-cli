@@ -455,7 +455,7 @@ pub fn execute_lookup(args: &LookupArgs) -> Result<()> {
 pub fn execute_current(args: &CurrentArgs) -> Result<()> {
     let session_id = resolve_session(None)?;
     let assignment = Registry::from_env()?.lookup(&session_id)?;
-    print_assignment(&assignment, args.json)
+    print_assignment_with_runtime(assignment, args.json)
 }
 
 pub fn execute_annotate(args: &AnnotateArgs) -> Result<()> {

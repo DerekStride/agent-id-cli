@@ -30,7 +30,7 @@ Reads an existing identity by session ID, canonical name, or slug. Without an ex
 
 ### `agent-id current`
 
-Reads the identity for `AGENT_ID_SESSION_ID` without registering a missing session. Use `--json` to print the complete assignment.
+Reads the identity for `AGENT_ID_SESSION_ID` without registering a missing session. In an active Herdr or Rex context, the JSON result also includes a transient live runtime projection when this assignment matches. Use `--json` to print the complete assignment.
 
 ```text
 --json              Print the complete assignment as JSON
