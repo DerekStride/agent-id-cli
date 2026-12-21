@@ -61,7 +61,7 @@ agent-id annotate --cwd "$PWD" "$AGENT_ID_SESSION_ID"
 agent-id annotate --clear-cwd "$AGENT_ID_SESSION_ID"
 ```
 
-The default CLI output is the full name. Use `--json` when a tool needs the session ID, name parts, realm, slug, optional timestamped summary, materialized state, working directory, and created/updated timestamps."#;
+The default CLI output is the full name for register/current and the session ID for lookup. Use `--json` when a tool needs the complete assignment, including its session ID, name parts, realm, slug, optional timestamped summary, materialized state, working directory, and created/updated timestamps."#;
 
     if prelude_only {
         return prelude.to_string();

@@ -31,7 +31,7 @@ fn executable(path: &std::path::Path, contents: &str) {
 }
 
 #[test]
-fn register_and_lookup_print_the_same_name() {
+fn lookup_prints_the_session_id_by_default() {
     let root = TempDir::new().unwrap();
     let registered = command(&root)
         .args(["register", "session-1", "--family", "Oak"])
@@ -47,7 +47,7 @@ fn register_and_lookup_print_the_same_name() {
         .output()
         .unwrap();
     assert!(looked_up.status.success(), "{looked_up:?}");
-    assert_eq!(looked_up.stdout, name.as_bytes());
+    assert_eq!(looked_up.stdout, b"session-1\n");
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn commands_discover_session_id_from_environment() {
     lookup.env("AGENT_ID_SESSION_ID", "env-session");
     let looked_up = lookup.args(["lookup"]).output().unwrap();
     assert!(looked_up.status.success(), "{looked_up:?}");
-    assert_eq!(looked_up.stdout, registered.stdout);
+    assert_eq!(looked_up.stdout, b"env-session\n");
 }
 
 #[test]

@@ -449,7 +449,12 @@ pub fn execute_register(args: &RegisterArgs) -> Result<()> {
 pub fn execute_lookup(args: &LookupArgs) -> Result<()> {
     let input = resolve_session(args.explicit_input())?;
     let assignment = Registry::from_env()?.lookup(&input)?;
-    print_assignment_with_runtime(assignment, args.json)
+    if args.json {
+        print_assignment_with_runtime(assignment, true)
+    } else {
+        println!("{}", assignment.session_id);
+        Ok(())
+    }
 }
 
 pub fn execute_current(args: &CurrentArgs) -> Result<()> {

@@ -21,7 +21,7 @@ Allocates a permanent identity. Registration is idempotent: an existing session 
 
 ### `agent-id lookup [IDENTIFIER]`
 
-Reads an existing identity by session ID, canonical name, or slug. Without an explicit identifier, lookup uses `AGENT_ID_SESSION_ID`. In an active Herdr or Rex context, the JSON result also includes a transient live runtime projection when this assignment matches.
+Reads an existing identity by session ID, canonical name, or slug. Without an explicit identifier, lookup uses `AGENT_ID_SESSION_ID`. Human-readable output is the matched session ID; `--json` prints the complete assignment. In an active Herdr or Rex context, the JSON result also includes a transient live runtime projection when this assignment matches.
 
 ```text
 --session-id ID     Provide the session ID explicitly
