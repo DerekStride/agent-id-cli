@@ -68,8 +68,8 @@ type IdentityResult = {
 };
 
 /**
- * Legacy metadata namespace. Both hosts persist the session file and lifecycle
- * state under `extensions.omp`; the CLI and Herdr discovery read it from there.
+ * Compatibility constant for consumers that need the OMP metadata namespace.
+ * Host-specific writers use `omp` on OMP and `pi` on Pi; Herdr reads both.
  */
 export const SESSION_METADATA_OWNER = "omp";
 
@@ -104,6 +104,47 @@ function runAgentId(args: string[]): string {
     stdio: ["pipe", "pipe", "pipe"],
     timeout: 5000,
   });
+}
+
+function rexExtension(): Record<string, unknown> | undefined {
+  const blockId = process.env.REX_BLOCK;
+  if (!blockId) return undefined;
+  try {
+    const session = JSON.parse(
+      execFileSync("rex", ["session", "inspect", "--json"], {
+        env: { ...process.env },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1500,
+      }),
+    ) as Record<string, unknown>;
+    const sessionId = typeof session.session_id === "string" ? session.session_id : undefined;
+    const windows = Array.isArray(session.windows) ? session.windows : [];
+    let hostId: string | undefined;
+    for (const window of windows) {
+      if (typeof window !== "object" || window === null) continue;
+      const layers = Array.isArray((window as Record<string, unknown>).layers)
+        ? ((window as Record<string, unknown>).layers as unknown[])
+        : [];
+      for (const layer of layers) {
+        if (typeof layer !== "object" || layer === null) continue;
+        const blocks = Array.isArray((layer as Record<string, unknown>).blocks)
+          ? (layer as Record<string, unknown>).blocks as unknown[]
+          : [];
+        for (const block of blocks) {
+          if (typeof block !== "object" || block === null) continue;
+          const record = block as Record<string, unknown>;
+          if (record.block_id === blockId && typeof record.host_id === "string") {
+            hostId = record.host_id;
+          }
+        }
+      }
+    }
+    if (!sessionId || !hostId) return undefined;
+    return { rex: { session_id: sessionId, block_id: blockId, host_id: hostId } };
+  } catch {
+    return undefined;
+  }
 }
 
 function lookupIdentity(sessionId: string): IdentityResult {
@@ -170,6 +211,7 @@ function ensureIdentity(sessionId: string): IdentityResult {
 export function sessionFileExtension(
   context: SessionContext,
   state?: ActivityStateValue,
+  owner: "omp" | "pi" = "omp",
 ): Record<string, unknown> | undefined {
   let sessionFile: string | undefined;
   try {
@@ -185,7 +227,7 @@ export function sessionFileExtension(
     data.session_file = sessionFile;
   }
   if (state !== undefined) data.state = state;
-  return Object.keys(data).length > 0 ? { [SESSION_METADATA_OWNER]: data } : undefined;
+  return Object.keys(data).length > 0 ? { [owner]: data } : undefined;
 }
 
 function updateActivityState(
@@ -199,7 +241,10 @@ function updateActivityState(
     const { assignment } = ensureIdentity(sessionId);
     annotateIdentity(sessionId, {
       cwd: context.cwd,
-      extensions: sessionFileExtension(context, value),
+      extensions: {
+        ...sessionFileExtension(context, value, host.kind),
+        ...rexExtension(),
+      },
     });
     // The slug is what other agents address (`agent-mail send --to <slug>`), so
     // surface it where a human can read it off the screen. Where and how it

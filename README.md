@@ -53,7 +53,7 @@ agent-id discover --all
 agent-id lookup "Spring Oak of Darkwood"
 ```
 
-Discovery shows non-stopped sessions by default, including available summaries, materialized states, and working directories. When run inside Herdr, default discovery is limited to identities matched to live Herdr agents; use `--all` to include historical registry records. Herdr state takes precedence when runtime information is available, followed by the extension's lifecycle state, with `unknown` when neither signal exists.
+Discovery shows non-stopped sessions by default, including available summaries, materialized states, and working directories. When run inside Herdr, default discovery is limited to identities matched to live Herdr agents; inside Rex, it is limited to identities matched to live Rex panes. Use `--all` to include historical registry records. Live Herdr or Rex state takes precedence when available, followed by the extension's lifecycle state, with `unknown` when neither signal exists.
 
 For standalone use without a host extension, register a harness session ID once and look it up later:
 

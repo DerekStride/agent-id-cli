@@ -42,11 +42,14 @@ const PI_EVENTS = new Set([
 
 let root: string;
 let savedPath: string | undefined;
+let savedRexBlock: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "agent-id-pi-"));
   mkdirSync(path.join(root, "registry"));
   savedPath = process.env.PATH;
+  savedRexBlock = process.env.REX_BLOCK;
+  delete process.env.REX_BLOCK;
   process.env.PATH = `${root}:/usr/bin:/bin`;
   process.env.AGENT_ID_TEST_LOG = path.join(root, "calls.log");
   process.env.AGENT_ID_TEST_REGISTRY = path.join(root, "registry");
@@ -65,10 +68,17 @@ esac
 `,
     { mode: 0o755 },
   );
+  writeFileSync(
+    path.join(root, "rex"),
+    `#!/bin/sh\nprintf '%s\\n' '{"session_id":"rex-session","windows":[{"layers":[{"blocks":[{"block_id":"rex-block","host_id":"rex-host"}]}]}]}'\n`,
+    { mode: 0o755 },
+  );
 });
 
 afterEach(() => {
   process.env.PATH = savedPath;
+  if (savedRexBlock === undefined) delete process.env.REX_BLOCK;
+  else process.env.REX_BLOCK = savedRexBlock;
   delete process.env.AGENT_ID_TEST_LOG;
   delete process.env.AGENT_ID_TEST_REGISTRY;
   rmSync(root, { recursive: true, force: true });
@@ -243,7 +253,7 @@ describe("Pi lifecycle", () => {
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, context);
     assert.deepEqual(states(), ["idle", "working", "idle", "stopped"]);
     assert.ok(
-      calls().at(-1)?.includes(`omp={"session_file":"/tmp/sessions/pi-session.jsonl","state":"stopped"}`),
+      calls().at(-1)?.includes(`pi={"session_file":"/tmp/sessions/pi-session.jsonl","state":"stopped"}`),
     );
     assert.ok(calls().at(-1)?.includes("--cwd /tmp/work"));
   });
@@ -469,15 +479,15 @@ describe("automatic summaries", () => {
 });
 
 describe("session metadata", () => {
-  test("reports an absolute session file through the legacy omp namespace", () => {
+  test("reports an absolute session file through the pi namespace", () => {
     const context = piContext("context-session");
-    assert.deepEqual(sessionFileExtension(context), {
-      omp: { session_file: "/tmp/sessions/context-session.jsonl" },
+    assert.deepEqual(sessionFileExtension(context, undefined, "pi"), {
+      pi: { session_file: "/tmp/sessions/context-session.jsonl" },
     });
     assert.deepEqual(
       buildAnnotateArgs("context-session", {
         cwd: "/tmp/context",
-        extensions: sessionFileExtension(context, "working"),
+        extensions: sessionFileExtension(context, "working", "pi"),
       }),
       [
         "annotate",
@@ -487,8 +497,18 @@ describe("session metadata", () => {
         "--cwd",
         "/tmp/context",
         "--extension",
-        'omp={"session_file":"/tmp/sessions/context-session.jsonl","state":"working"}',
+        'pi={"session_file":"/tmp/sessions/context-session.jsonl","state":"working"}',
       ],
+    );
+  });
+
+  test("records the Rex session, block, and host when REX_BLOCK is present", async () => {
+    process.env.REX_BLOCK = "rex-block";
+    await harness().emit("session_start", {}, piContext("rex-session-agent"));
+    assert.ok(
+      calls().at(-1)?.includes(
+        'rex={"session_id":"rex-session","block_id":"rex-block","host_id":"rex-host"}',
+      ),
     );
   });
 

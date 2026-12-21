@@ -476,8 +476,9 @@ pub fn execute_annotate(args: &AnnotateArgs) -> Result<()> {
 
 pub fn execute_discover(args: &DiscoverArgs) -> Result<()> {
     let assignments = Registry::from_env()?.discover(args.recent, args.realm.as_deref())?;
-    let mut records =
+    let records =
         crate::herdr::augment_discovery(assignments, args.all, args.herdr_session.as_deref());
+    let mut records = crate::rex::augment_discovery(records, args.all);
     if !args.all {
         records.retain(|record| record.assignment.state.value != ActivityStateValue::Stopped);
     }
@@ -498,6 +499,9 @@ pub fn execute_discover(args: &DiscoverArgs) -> Result<()> {
             }
             if let Some(cwd) = assignment.cwd.as_ref() {
                 annotations.push(format!("cwd:{cwd}"));
+            }
+            if let Some(rex) = record.rex.as_ref() {
+                annotations.push(format!("rex:{}", rex.state));
             }
             if let Some(runtime) = record.runtime {
                 for location in runtime.locations {
@@ -907,7 +911,22 @@ fn materialize_omp_activity_state(
     extensions: &BTreeMap<String, ExtensionMetadata>,
     fallback_updated_at: DateTime<Utc>,
 ) -> ActivityState {
-    omp_activity_state(extensions).unwrap_or_else(|| ActivityState::unknown(fallback_updated_at))
+    let pi_state = extensions.get("pi").and_then(|metadata| {
+        let state = metadata.data.get(OMP_STATE_KEY)?;
+        let value = state.as_str().or_else(|| state.get("value")?.as_str())?;
+        Some((
+            ActivityState::from_external(value, metadata.updated_at),
+            metadata.updated_at,
+        ))
+    });
+    let omp_state = omp_activity_state(extensions)
+        .and_then(|state| Some((state, extensions.get(OMP_EXTENSION_OWNER)?.updated_at)));
+    [omp_state, pi_state]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(_, updated_at)| *updated_at)
+        .map(|(state, _)| state)
+        .unwrap_or_else(|| ActivityState::unknown(fallback_updated_at))
 }
 
 fn set_omp_activity_state(

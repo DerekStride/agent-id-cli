@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     io::Read,
@@ -16,9 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::activity::ActivityState;
 use crate::registry::Assignment;
 
-/// Legacy metadata namespace. The companion extension records the absolute
-/// session file here on every host (OMP and Pi); the name is not a host label.
-const OMP_EXTENSION_OWNER: &str = "omp";
+/// Session-file references written by the OMP and Pi companion integrations.
+const SESSION_FILE_OWNERS: [&str; 2] = ["omp", "pi"];
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const SNAPSHOT_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 const SNAPSHOT_ERROR_LIMIT: u64 = 64 * 1024;
@@ -29,6 +28,8 @@ pub struct DiscoveredAssignment {
     pub assignment: Assignment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rex: Option<crate::rex::RexProjection>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -126,7 +127,7 @@ pub fn augment_discovery(
             && (!herdr_environment()
                 || !assignments
                     .iter()
-                    .any(|assignment| omp_session_file(assignment).is_some())))
+                    .any(|assignment| session_files(assignment).next().is_some())))
     {
         return base_records(assignments);
     }
@@ -156,6 +157,7 @@ pub fn base_records(assignments: Vec<Assignment>) -> Vec<DiscoveredAssignment> {
         .map(|assignment| DiscoveredAssignment {
             assignment,
             runtime: None,
+            rex: None,
         })
         .collect()
 }
@@ -257,13 +259,16 @@ fn join_snapshot(
     let mut by_session_file = HashMap::new();
     for (index, assignment) in assignments.iter().enumerate() {
         by_session_id.insert(assignment.session_id.as_str(), index);
-        let Some(session_file) = omp_session_file(assignment) else {
-            continue;
-        };
-        by_session_file
-            .entry(session_file)
-            .and_modify(|index: &mut Option<usize>| *index = None)
-            .or_insert(Some(index));
+        let mut seen_session_files = HashSet::new();
+        for session_file in session_files(assignment) {
+            if !seen_session_files.insert(session_file) {
+                continue;
+            }
+            by_session_file
+                .entry(session_file)
+                .and_modify(|index: &mut Option<usize>| *index = None)
+                .or_insert(Some(index));
+        }
     }
 
     let tabs: HashMap<_, _> = snapshot
@@ -347,18 +352,21 @@ fn join_snapshot(
             DiscoveredAssignment {
                 assignment,
                 runtime,
+                rex: None,
             }
         })
         .collect()
 }
 
-fn omp_session_file(assignment: &Assignment) -> Option<&str> {
-    assignment
-        .extensions
-        .get(OMP_EXTENSION_OWNER)?
-        .data
-        .get("session_file")?
-        .as_str()
+fn session_files(assignment: &Assignment) -> impl Iterator<Item = &str> {
+    SESSION_FILE_OWNERS.into_iter().filter_map(|owner| {
+        assignment
+            .extensions
+            .get(owner)?
+            .data
+            .get("session_file")?
+            .as_str()
+    })
 }
 
 #[cfg(test)]
@@ -372,11 +380,19 @@ mod tests {
     use crate::registry::ExtensionMetadata;
 
     fn assignment(session_id: &str, session_file: Option<&str>) -> Assignment {
+        assignment_with_owner(session_id, session_file, "pi")
+    }
+
+    fn assignment_with_owner(
+        session_id: &str,
+        session_file: Option<&str>,
+        owner: &str,
+    ) -> Assignment {
         let now = Utc.timestamp_opt(0, 0).single().unwrap();
         let mut extensions = BTreeMap::new();
         if let Some(session_file) = session_file {
             extensions.insert(
-                "omp".to_string(),
+                owner.to_string(),
                 ExtensionMetadata {
                     data: json!({ "session_file": session_file }),
                     updated_at: now,
@@ -495,8 +511,8 @@ mod tests {
     fn joins_any_host_whose_pane_session_and_source_agree() {
         let now = Utc.timestamp_opt(2, 0).single().unwrap();
         let assignments = vec![
-            assignment("omp-session", Some("/tmp/omp.jsonl")),
-            assignment("pi-session", Some("/tmp/pi.jsonl")),
+            assignment_with_owner("omp-session", Some("/tmp/omp.jsonl"), "omp"),
+            assignment_with_owner("pi-session", Some("/tmp/pi.jsonl"), "pi"),
             assignment("other-session", None),
         ];
         let records = join_snapshot(

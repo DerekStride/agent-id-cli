@@ -4,6 +4,7 @@ pub mod herdr;
 pub mod names;
 pub mod prime;
 pub mod registry;
+pub mod rex;
 
 use anyhow::Result;
 

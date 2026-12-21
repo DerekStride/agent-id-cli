@@ -48,11 +48,14 @@ mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple }));
 
 let root: string;
 let savedPath: string | undefined;
+let savedRexBlock: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "agent-id-omp-"));
   mkdirSync(path.join(root, "registry"));
   savedPath = process.env.PATH;
+  savedRexBlock = process.env.REX_BLOCK;
+  delete process.env.REX_BLOCK;
   process.env.PATH = `${root}:/usr/bin:/bin`;
   process.env.AGENT_ID_TEST_LOG = path.join(root, "calls.log");
   process.env.AGENT_ID_TEST_REGISTRY = path.join(root, "registry");
@@ -71,11 +74,18 @@ esac
 `,
     { mode: 0o755 },
   );
+  writeFileSync(
+    path.join(root, "rex"),
+    `#!/bin/sh\nprintf '%s\\n' '{"session_id":"rex-session","windows":[{"layers":[{"blocks":[{"block_id":"rex-block","host_id":"rex-host"}]}]}]}'\n`,
+    { mode: 0o755 },
+  );
   completeSimple.mockClear();
 });
 
 afterEach(() => {
   process.env.PATH = savedPath;
+  if (savedRexBlock === undefined) delete process.env.REX_BLOCK;
+  else process.env.REX_BLOCK = savedRexBlock;
   delete process.env.AGENT_ID_TEST_LOG;
   delete process.env.AGENT_ID_TEST_REGISTRY;
   rmSync(root, { recursive: true, force: true });
@@ -459,6 +469,14 @@ describe("session metadata", () => {
       "--extension",
       'omp={"session_file":"/tmp/sessions/context-session.jsonl","state":"working"}',
     ]);
+  });
+
+  test("records the Rex session, block, and host when REX_BLOCK is present", async () => {
+    process.env.REX_BLOCK = "rex-block";
+    await harness().emit("session_start", {}, ompContext("rex-session-agent"));
+    expect(calls().at(-1)).toContain(
+      'rex={"session_id":"rex-session","block_id":"rex-block","host_id":"rex-host"}',
+    );
   });
 
   test("ignores missing, relative, and failing session files", () => {

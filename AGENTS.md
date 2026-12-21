@@ -55,7 +55,7 @@ Updates summary, OMP lifecycle state, working-directory metadata, or namespaced 
 
 ### `agent-id discover`
 
-Lists non-stopped assignments by `updated_at`, newest first. Use `--all` to include stopped assignments. Outside Herdr, discovery includes all matching non-stopped registry assignments. Inside Herdr, default discovery is limited to assignments matched to live Herdr agents; `--all` retains all registry assignments while adding runtime projections. The top-level state is materialized from Herdr runtime state first, then the OMP extension state, and otherwise `unknown`. Human-readable results include available summaries, materialized states, and working directories; JSON includes the complete assignments. Herdr runtime matching is host-neutral: a Herdr agent joins an assignment only when its pane host label, session owner, and `herdr:<host>` source agree and its session reference exactly matches the assignment's session ID or the session file recorded under `extensions.omp`; ambiguous duplicate session files are never matched.
+Lists non-stopped assignments by `updated_at`, newest first. Use `--all` to include stopped assignments. Outside Herdr and Rex, discovery includes all matching non-stopped registry assignments. Inside Herdr, default discovery is limited to assignments matched to live Herdr agents; inside Rex, it is limited to assignments matched to live Rex panes. `--all` retains all registry assignments while adding runtime projections. The top-level state is materialized from live Herdr or Rex state first, then the newest OMP/Pi extension state, and otherwise `unknown`. Human-readable results include available summaries, materialized states, and working directories; JSON includes the complete assignments. Herdr runtime matching is host-neutral: a Herdr agent joins an assignment only when its pane host label, session owner, and `herdr:<host>` source agree and its session reference exactly matches the assignment's session ID or the session file recorded under `extensions.omp` or `extensions.pi`; ambiguous duplicate session files are never matched.
 
 ```text
 --limit N           Maximum records (default 20; zero means all)
@@ -70,7 +70,7 @@ Lists non-stopped assignments by `updated_at`, newest first. Use `--all` to incl
 
 Snapshot subprocess and output waits share a two-second deadline; unavailable, malformed, oversized, or timed-out snapshots fall back to registry results with a warning on stderr, leaving stdout JSON clean. Captured output is limited to 16 MiB for stdout and 64 KiB for stderr.
 
-The JSON schema is unchanged: `runtime.state` and location `agent_status` preserve raw Herdr values (including `done`, whose normalized top-level state is `unknown`). Only one explicit session is supported, so all runtime locations belong to that caller-selected target. Runtime overlays are never persisted.
+Herdr `runtime.state` and each location's `agent_status` preserve raw values (including `done`, whose normalized top-level state is `unknown`). In a Rex session, `rex` contains a separate runtime projection with the live session, host, block, window, and program-status records; its top-level state maps `working`, `idle`, and `blocked`, while values such as `done` and `error` remain raw in the projection and normalize to `unknown`. Both runtime overlays are never persisted.
 
 ### `agent-id prune`
 
@@ -88,7 +88,7 @@ Prints the agent-facing workflow and command contract. `--prelude` omits the com
 
 ## OMP and Pi extension implementation
 
-`extensions/agent-id.ts` is the shared companion extension for OMP and Pi. It reads the authoritative session ID and working directory from the host, invokes the `agent-id` binary from `PATH` with explicit arguments, parses the returned assignment, and manages session lifecycle and summaries. Lifecycle signals and the session file are stored under the `extensions.omp` namespace on both hosts; that name is a documented legacy namespace read by the CLI and Herdr discovery, not a host indicator.
+`extensions/agent-id.ts` is the shared companion extension for OMP and Pi. It reads the authoritative session ID and working directory from the host, invokes the `agent-id` binary from `PATH` with explicit arguments, parses the returned assignment, and manages session lifecycle and summaries. Lifecycle signals and the session file are stored under `extensions.omp` on OMP and `extensions.pi` on Pi; Herdr discovery reads both namespaces.
 
 | Host event | Extension behavior |
 |---|---|
@@ -146,11 +146,11 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-Session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP lifecycle state is stored in `extensions.omp.data.state`.
+Session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
 
 Realm resolution order is `--realm`, `AGENT_REALM` for tests or overrides, then `$XDG_CONFIG_HOME/agent-id/realm` with `$HOME/.config/agent-id/realm` as fallback. If no configuration exists, registration selects a realm and persists it for future sessions on the machine.
 
-Summary, working-directory, and extension fields update independently of the permanent name. Extension owners are bounded lowercase namespaces; each update atomically replaces one owner's JSON value. The extension writes its absolute session file and lifecycle state under the legacy `extensions.omp` namespace on both OMP and Pi; discover materializes the top-level state from the Herdr runtime projection when present, then the OMP signal, then `unknown`.
+Summary, working-directory, and extension fields update independently of the permanent name. Extension owners are bounded lowercase namespaces; each update atomically replaces one owner's JSON value. The extension writes its absolute session file and lifecycle state under `extensions.omp` on OMP and `extensions.pi` on Pi. When `REX_BLOCK` is available, it also records the current Rex session, block, and host IDs under `extensions.rex`. Discover materializes live Herdr or Rex state when available, then the newest OMP/Pi signal, then `unknown`; runtime overlays are not persisted.
 
 ## Release workflow
 
