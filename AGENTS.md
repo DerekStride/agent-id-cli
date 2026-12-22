@@ -146,7 +146,11 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-Session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
+The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then defaults to `filesystem`. There is no backend config file. The extensions inherit the environment. HTTP fails before realm creation or registry access with `HTTP backend not implemented`.
+
+`Registry` exposes registration, lookup, annotation, discovery and pruning. Local stores use the same persisted assignment format. The filesystem uses an advisory `.registry.lock` for cooperating processes. SQLite stores records in `registry.sqlite3` under the registry root, with one row per session and a unique realm-qualified slug. Immediate write transactions cover allocation and read-modify-write updates. Discovery and prune scan local assignments. Each backend has independent claims and records. No automatic migration runs. Live Herdr and Rex projections are added after reading the registry.
+
+Filesystem session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
 
 Realm resolution order is `--realm`, `AGENT_REALM` for tests or overrides, then `$XDG_CONFIG_HOME/agent-id/realm` with `$HOME/.config/agent-id/realm` as fallback. If no configuration exists, registration selects a realm and persists it for future sessions on the machine.
 

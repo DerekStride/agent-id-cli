@@ -64,6 +64,20 @@ agent-id lookup SESSION_ID
 
 Run `agent-id --help` or `agent-id <command> --help` for all commands and options.
 
+### Try SQLite locally
+
+The filesystem registry remains the default. To try a separate SQLite registry for one command or for an entire shell (including extensions launched from it), use:
+
+```bash
+agent-id --backend sqlite register demo
+AGENT_ID_BACKEND=sqlite agent-id lookup demo
+export AGENT_ID_BACKEND=sqlite
+agent-id discover
+unset AGENT_ID_BACKEND
+```
+
+The flag overrides the environment. SQLite uses `registry.sqlite3` under `$AGENT_ID_HOME` (by default `$XDG_DATA_HOME/agent-id` or `~/.local/share/agent-id`). Switching backends leaves each registry in place. They share the machine realm setting but do not import or synchronize identities. The same session can receive different names in each registry. HTTP is reserved and returns an error.
+
 ## Origin and companion project
 
 `agent-id` is based on Josh Beckman's [design for coordinating dozens of coding agents](https://gist.github.com/joshbeckman/d21dbd6c566470e4d012392fd3cb8ed8). It carries forward the central identity decisions from that work: externally assigned human-readable names keyed to stable harness session IDs, machine realms that partition allocation, and durable lookup independent of model self-report. This project extracts the identity registry and host lifecycle integration; agent-to-agent communication, workspaces, and other coordination concerns remain separate.

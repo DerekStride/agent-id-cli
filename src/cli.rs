@@ -2,6 +2,14 @@ use crate::activity::ActivityStateValue;
 
 use clap::{Args, Command, CommandFactory, Parser, Subcommand};
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum, Default)]
+pub enum Backend {
+    #[default]
+    Filesystem,
+    Sqlite,
+    Http,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "agent-id",
@@ -10,6 +18,15 @@ use clap::{Args, Command, CommandFactory, Parser, Subcommand};
     long_about = "agent-id assigns permanent human-readable names to stable agent-harness session IDs."
 )]
 pub struct Cli {
+    /// Select the identity registry
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        env = "AGENT_ID_BACKEND",
+        default_value = "filesystem"
+    )]
+    pub backend: Backend,
     #[command(subcommand)]
     pub command: Commands,
 }

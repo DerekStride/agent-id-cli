@@ -11,6 +11,7 @@ fn command(root: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-id"));
     command
         .env("AGENT_ID_HOME", root.path())
+        .env_remove("AGENT_ID_BACKEND")
         .env("AGENT_REALM", "Darkwood")
         .env_remove("AGENT_ID_SESSION_ID")
         .env_remove("AGENT_SESSION_ID")
@@ -637,6 +638,14 @@ fn discover_excludes_only_stopped_assignments_by_default() {
 #[cfg(unix)]
 #[test]
 fn discover_overlays_matching_herdr_runtime_without_persisting_it() {
+    for backend in ["filesystem", "sqlite"] {
+        check_herdr_overlay(backend);
+    }
+}
+
+#[cfg(unix)]
+fn check_herdr_overlay(backend: &str) {
+    let command = |root: &TempDir| registry_command(root, backend);
     let root = TempDir::new().unwrap();
     let registered = command(&root)
         .args(["register", "runtime-session", "--json"])
@@ -1090,6 +1099,7 @@ fn registration_auto_creates_realm_when_missing() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-id"));
     command
         .env("AGENT_ID_HOME", root.path())
+        .env_remove("AGENT_ID_BACKEND")
         .env("XDG_CONFIG_HOME", config_dir.path())
         .env_remove("AGENT_REALM")
         .env_remove("AGENT_ID_SESSION_ID");
@@ -1105,4 +1115,150 @@ fn registration_auto_creates_realm_when_missing() {
     assert!(realm_file.is_file());
     let persisted_realm = std::fs::read_to_string(&realm_file).unwrap();
     assert_eq!(persisted_realm.trim(), assignment.realm);
+}
+
+fn registry_command(root: &TempDir, backend: &str) -> Command {
+    let mut cmd = command(root);
+    cmd.env("AGENT_ID_BACKEND", backend)
+        .env("AGENT_ID_SESSION_ID", "durable")
+        .env_remove("REX_BLOCK");
+    cmd
+}
+
+fn json_run(mut cmd: Command, args: &[&str]) -> Value {
+    let result = cmd.args(args).arg("--json").output().unwrap();
+    assert!(result.status.success(), "{args:?} {result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn registry_contract_across_processes() {
+    for backend in ["filesystem", "sqlite"] {
+        let root = TempDir::new().unwrap();
+        let run = |args: &[&str]| json_run(registry_command(&root, backend), args);
+        let a = run(&["register", "--family", "Oak"]);
+        run(&[
+            "annotate",
+            "--summary",
+            "Review",
+            "--state",
+            "working",
+            "--cwd",
+            "/tmp",
+            "--extension",
+            r#"pi={"session_file":"/tmp/a"}"#,
+        ]);
+        let again = run(&["register", "--family", "Ash", "--realm", "Elsewhere"]);
+        for field in ["name", "slug", "realm", "created_at"] {
+            assert_eq!(again[field], a[field]);
+        }
+        assert_eq!(again["summary"]["text"], "Review");
+        assert_eq!(again["extensions"]["pi"]["data"]["session_file"], "/tmp/a");
+        assert_eq!(again["state"]["value"], "working");
+        assert_eq!(run(&["current"]), again);
+        for id in [&a["name"], &a["slug"], &a["session_id"]] {
+            let result = registry_command(&root, backend)
+                .args(["lookup", id.as_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(result.stdout, b"durable\n");
+            assert_eq!(run(&["lookup", id.as_str().unwrap()]), again);
+        }
+        run(&["annotate", "--state", "stopped", "--clear-summary"]);
+        assert_eq!(run(&["discover"]), serde_json::json!([]));
+        assert_eq!(
+            run(&["discover", "--all", "--realm", "Darkwood"])[0]["state"]["value"],
+            "stopped"
+        );
+        let before = "2099-01-01T00:00:00Z";
+        assert_eq!(
+            run(&["prune", "--before", before, "--dry-run"])["candidates"][0]["slug"],
+            a["slug"]
+        );
+        assert_eq!(
+            run(&["prune", "--before", before])["removed"][0]["claim_removed"],
+            true
+        );
+        assert_eq!(run(&["discover", "--all"]), serde_json::json!([]));
+    }
+}
+
+#[test]
+fn concurrent_registration_resolves_collisions() {
+    use std::{collections::BTreeMap, process::Stdio};
+    for backend in ["filesystem", "sqlite"] {
+        let root = TempDir::new().unwrap();
+        // race2 and race12 have the same first candidate with the bundled lists.
+        let children: Vec<_> = (0..12)
+            .map(|i| {
+                let id = ["race2", "race12", "shared"][i % 3];
+                registry_command(&root, backend)
+                    .args([
+                        "register",
+                        id,
+                        "--family",
+                        if id == "shared" && i % 2 == 0 {
+                            "Ash"
+                        } else {
+                            "Oak"
+                        },
+                        "--json",
+                    ])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut owners = BTreeMap::new();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let a: Assignment = serde_json::from_slice(&out.stdout).unwrap();
+            if let Some(owner) = owners.insert(a.slug, a.session_id.clone()) {
+                assert_eq!(owner, a.session_id);
+            }
+        }
+        assert_eq!(owners.len(), 3);
+        for (slug, id) in owners {
+            assert_eq!(
+                json_run(registry_command(&root, backend), &["lookup", &slug])["session_id"],
+                id
+            );
+        }
+        if backend == "filesystem" {
+            assert_eq!(
+                std::fs::read_dir(root.path().join("by-name"))
+                    .unwrap()
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+#[test]
+fn selection_is_explicit_and_isolated() {
+    let root = TempDir::new().unwrap();
+    let failed = command(&root)
+        .args(["--backend", "http", "register"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("HTTP backend not implemented"));
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let a = json_run(command(&root), &["register", "only-files"]);
+    assert!(!root.path().join("registry.sqlite3").exists());
+    assert_eq!(
+        json_run(registry_command(&root, "sqlite"), &["discover", "--all"]),
+        serde_json::json!([])
+    );
+    assert!(root.path().join("registry.sqlite3").is_file());
+    json_run(registry_command(&root, "sqlite"), &["register", "only-db"]);
+    assert_eq!(
+        json_run(
+            registry_command(&root, "sqlite"),
+            &["discover", "--backend", "filesystem", "--all"]
+        ),
+        serde_json::json!([a])
+    );
 }
