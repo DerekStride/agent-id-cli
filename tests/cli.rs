@@ -1288,3 +1288,61 @@ fn concurrent_annotations_preserve_other_owners() {
         }
     }
 }
+
+#[test]
+fn sqlite_rejects_foreign_databases_without_changing_them() {
+    for sql in [
+        "CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('keep me');",
+        "PRAGMA application_id=12345;",
+        "CREATE TABLE old(id INTEGER); DROP TABLE old;",
+    ] {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("registry.sqlite3");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for args in [
+            vec!["lookup", "missing"],
+            vec!["discover"],
+            vec!["register", "new"],
+        ] {
+            let result = registry_command(&root, "sqlite")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("not an Agent ID database"),
+                "{result:?}"
+            );
+            assert!(std::fs::read(&path).unwrap() == before);
+        }
+    }
+}
+
+#[test]
+fn sqlite_rejects_unsupported_registry_version() {
+    let root = TempDir::new().unwrap();
+    json_run(registry_command(&root, "sqlite"), &["register", "saved"]);
+    let path = root.path().join("registry.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        1
+    );
+    db.execute_batch("PRAGMA user_version=999").unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let result = registry_command(&root, "sqlite")
+        .args(["lookup", "saved"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unsupported Agent ID schema version 999")
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+}

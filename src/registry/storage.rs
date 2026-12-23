@@ -94,22 +94,50 @@ impl Local for Sqlite {
         let path = root.join("registry.sqlite3");
         let mut db = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
         db.busy_timeout(std::time::Duration::from_secs(15))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS assignments (
-                    session_id TEXT PRIMARY KEY NOT NULL,
-                    slug TEXT UNIQUE NOT NULL,
-                    record TEXT NOT NULL
-                )",
-        )?;
-        let tx = db.transaction_with_behavior(if write {
+        // Reserve the writer slot before first use. Another process may
+        // initialize between this hint and BEGIN, so check again under lock.
+        let initializing = fs::metadata(&path)?.len() == 0;
+        let tx = db.transaction_with_behavior(if write || initializing {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
         })?;
+        validate_or_initialize(&tx, &path)
+            .with_context(|| format!("validate {}", path.display()))?;
         let result = operation(&*tx)?;
         tx.commit()?;
         Ok(result)
     }
+}
+
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGID");
+const SCHEMA_VERSION: i32 = 1;
+
+fn validate_or_initialize(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<()> {
+    // BEGIN IMMEDIATE can allocate a page in memory before the first commit.
+    // Check the file under the transaction lock, including for empty schemas.
+    if fs::metadata(path)?.len() == 0 {
+        tx.execute_batch(
+            "CREATE TABLE assignments (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                slug TEXT UNIQUE NOT NULL,
+                record TEXT NOT NULL
+            )",
+        )?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        return Ok(());
+    }
+
+    let id: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if id != APPLICATION_ID {
+        bail!("not an Agent ID database");
+    }
+    let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        bail!("unsupported Agent ID schema version {version} (expected {SCHEMA_VERSION})");
+    }
+    Ok(())
 }
 
 struct Files<'a> {
