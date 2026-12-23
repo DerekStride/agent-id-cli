@@ -82,14 +82,37 @@ pub struct PruneReport {
     pub errors: Vec<String>,
 }
 
+/// Each call is one backend operation. Registration must claim both session
+/// and slug atomically, and mutations must serialize read-modify-write.
+trait Operations: std::fmt::Debug + Send + Sync {
+    fn register(
+        &self,
+        session_id: &str,
+        family_name: Option<&str>,
+        realm: &str,
+    ) -> Result<Assignment>;
+    fn lookup(&self, input: &str) -> Result<Assignment>;
+    fn annotate(&self, session_id: &str, update: ActivityUpdate) -> Result<Assignment>;
+    fn discover(&self, recent_hours: Option<i64>, realm: Option<&str>) -> Result<Vec<Assignment>>;
+    fn prune(&self, cutoff: DateTime<Utc>, dry_run: bool) -> Result<PruneReport>;
+}
 #[derive(Debug, Clone)]
 pub struct Registry {
-    root: PathBuf,
-    backend: Backend,
+    backend: std::sync::Arc<dyn Operations>,
 }
 
 impl Registry {
     pub fn from_env() -> Result<Self> {
+        Self::selected(Backend::Filesystem)
+    }
+
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            backend: std::sync::Arc::new(storage::Filesystem(root)),
+        }
+    }
+
+    pub fn selected(backend: Backend) -> Result<Self> {
         let root = if let Some(path) = env::var_os("AGENT_ID_HOME") {
             PathBuf::from(path)
         } else if let Some(path) = env::var_os("XDG_DATA_HOME") {
@@ -98,241 +121,37 @@ impl Registry {
             home_dir()?.join(".local/share/agent-id")
         };
 
-        Ok(Self::new(root))
-    }
-
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            backend: Backend::Filesystem,
+        match backend {
+            Backend::Filesystem => Ok(Self::new(root)),
+            Backend::Sqlite => Ok(Self {
+                backend: std::sync::Arc::new(storage::Sqlite(root)),
+            }),
+            Backend::Http => bail!("HTTP backend not implemented"),
         }
     }
-
-    pub fn selected(backend: Backend) -> Result<Self> {
-        Ok(Self {
-            backend,
-            ..Self::from_env()?
-        })
-    }
-
     pub fn register(
         &self,
         session_id: &str,
         family_name: Option<&str>,
         realm: &str,
     ) -> Result<Assignment> {
-        let session_id = validate_session_id(session_id)?;
-        self.transaction(true, |store| {
-            if let Some(mut existing) = store.session(&session_id)? {
-                existing.updated_at = Utc::now();
-                store.update(&existing)?;
-                return Ok(existing);
-            }
-
-            let realm = normalize_component(realm, "realm")?;
-            let requested_family = family_name
-                .map(|value| normalize_component(value, "family name"))
-                .transpose()?;
-            let first_names = names::first_names();
-            let family_names = names::family_names();
-            if first_names.is_empty() || family_names.is_empty() {
-                bail!("name lists are empty");
-            }
-
-            for attempt in 0..100_000_u64 {
-                let (first, family) = candidate(
-                    &session_id,
-                    attempt,
-                    &first_names,
-                    &family_names,
-                    requested_family.as_deref(),
-                );
-                if first == family {
-                    continue;
-                }
-
-                let first_name = title_word(first);
-                let family_name = title_word(&family);
-
-                let name = format!("{first_name} {family_name} of {realm}");
-                let slug = slug(&first_name, &family_name, &realm);
-                let now = Utc::now();
-                let assignment = Assignment {
-                    version: 1,
-                    session_id: session_id.clone(),
-                    name,
-                    slug,
-                    first_name,
-                    family_name,
-                    realm: realm.clone(),
-                    state: ActivityState::unknown(now),
-                    cwd: None,
-                    summary: None,
-                    extensions: BTreeMap::new(),
-                    created_at: now,
-                    updated_at: now,
-                };
-                if !store.insert(&assignment)? {
-                    continue;
-                }
-                return Ok(assignment);
-            }
-
-            bail!("exhausted available names for realm {realm}")
-        })
+        self.backend.register(session_id, family_name, realm)
     }
-
     pub fn lookup(&self, input: &str) -> Result<Assignment> {
-        let input = require_nonempty(input, "lookup identifier")?;
-        self.transaction(false, |store| {
-            if let Ok(session_id) = validate_session_id(&input) {
-                if let Some(found) = store.session(&session_id)? {
-                    return Ok(found);
-                }
-            }
-            for slug in lookup_slugs(&input) {
-                if let Some(found) = store.by_slug(&slug)? {
-                    return Ok(found);
-                }
-            }
-            bail!(
-            "no identity found for '{input}'; lookup accepts a session ID, canonical name, or slug"
-        )
-        })
+        self.backend.lookup(input)
     }
-
     pub fn annotate(&self, session_id: &str, update: ActivityUpdate) -> Result<Assignment> {
-        let session_id = validate_session_id(session_id)?;
-        if update.summary.is_none()
-            && !update.clear_summary
-            && update.state.is_none()
-            && !update.clear_state
-            && update.cwd.is_none()
-            && !update.clear_cwd
-            && update.extensions.is_empty()
-            && update.clear_extensions.is_empty()
-        {
-            bail!("pass at least one activity update");
-        }
-        if update.summary.is_some() && update.clear_summary {
-            bail!("summary and clear_summary are mutually exclusive");
-        }
-        if update.state.is_some() && update.clear_state {
-            bail!("state and clear_state are mutually exclusive");
-        }
-        if update.cwd.is_some() && update.clear_cwd {
-            bail!("cwd and clear_cwd are mutually exclusive");
-        }
-        if let Some(owner) = update
-            .extensions
-            .keys()
-            .find(|owner| update.clear_extensions.contains(*owner))
-        {
-            bail!("extension {owner} cannot be set and cleared together");
-        }
-
-        self.transaction(true, |store| {
-            let mut assignment = store.session(&session_id)?.with_context(|| {
-                format!(
-                    "no identity registered for session {session_id}; run `agent-id register {session_id}`"
-                )
-            })?;
-            let summary = update
-                .summary
-                .as_deref()
-                .map(normalize_summary)
-                .transpose()?;
-            let cwd = update.cwd.as_deref().map(normalize_cwd).transpose()?;
-            let now = Utc::now();
-            if update.summary.is_some() {
-                assignment.summary = summary.map(|text| ActivitySummary {
-                    text,
-                    updated_at: now,
-                });
-            } else if update.clear_summary {
-                assignment.summary = None;
-            }
-            if update.cwd.is_some() {
-                assignment.cwd = cwd;
-            } else if update.clear_cwd {
-                assignment.cwd = None;
-            }
-            for (owner, data) in update.extensions {
-                assignment.extensions.insert(
-                    owner,
-                    ExtensionMetadata {
-                        data,
-                        updated_at: now,
-                    },
-                );
-            }
-            for owner in update.clear_extensions {
-                assignment.extensions.remove(&owner);
-            }
-            if let Some(value) = update.state {
-                set_omp_activity_state(&mut assignment.extensions, value, now);
-            } else if update.clear_state {
-                clear_omp_activity_state(&mut assignment.extensions, now);
-            }
-            normalize_omp_activity_state(&mut assignment.extensions, now);
-            assignment.updated_at = now;
-            assignment.state = materialize_omp_activity_state(&assignment.extensions, now);
-            store.update(&assignment)?;
-            Ok(assignment)
-        })
+        self.backend.annotate(session_id, update)
     }
-
     pub fn discover(
         &self,
         recent_hours: Option<i64>,
         realm: Option<&str>,
     ) -> Result<Vec<Assignment>> {
-        if recent_hours.is_some_and(|hours| hours < 0) {
-            bail!("--recent must be non-negative");
-        }
-        let realm = realm
-            .map(|value| normalize_component(value, "realm"))
-            .transpose()?;
-        let cutoff = recent_hours.map(|hours| Utc::now() - Duration::hours(hours));
-        let mut assignments = self.transaction(false, |store| store.all())?;
-        assignments.retain(|a| {
-            realm.as_ref().is_none_or(|r| r == &a.realm)
-                && cutoff.is_none_or(|time| a.updated_at >= time)
-        });
-        assignments.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        Ok(assignments)
+        self.backend.discover(recent_hours, realm)
     }
-
     pub fn prune(&self, cutoff: DateTime<Utc>, dry_run: bool) -> Result<PruneReport> {
-        self.transaction(!dry_run, |store| {
-            let mut candidates = store.all()?;
-            candidates.retain(|a| a.updated_at < cutoff);
-            candidates.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
-            let mut report = PruneReport {
-                cutoff,
-                dry_run,
-                candidates,
-                removed: Vec::new(),
-                errors: Vec::new(),
-            };
-            if dry_run {
-                return Ok(report);
-            }
-
-            for assignment in &report.candidates {
-                let Some(claim_removed) = store.remove(assignment, &mut report.errors)? else {
-                    continue;
-                };
-                report.removed.push(PrunedIdentity {
-                    session_id: assignment.session_id.clone(),
-                    name: assignment.name.clone(),
-                    slug: assignment.slug.clone(),
-                    updated_at: assignment.updated_at,
-                    claim_removed,
-                });
-            }
-            Ok(report)
-        })
+        self.backend.prune(cutoff, dry_run)
     }
 }
 

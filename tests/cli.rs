@@ -1262,3 +1262,29 @@ fn selection_is_explicit_and_isolated() {
         serde_json::json!([a])
     );
 }
+
+#[test]
+fn concurrent_annotations_preserve_other_owners() {
+    for backend in ["filesystem", "sqlite"] {
+        let root = TempDir::new().unwrap();
+        let cmd = || registry_command(&root, backend);
+        let original = json_run(cmd(), &["register"]);
+        let children: Vec<_> = (0..12)
+            .map(|i| {
+                cmd()
+                    .args(["annotate", "--extension", &format!("owner{i}={i}")])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let updated = json_run(cmd(), &["current"]);
+        assert_eq!(updated["slug"], original["slug"]);
+        for i in 0..12 {
+            assert_eq!(updated["extensions"][format!("owner{i}")]["data"], i);
+        }
+    }
+}
