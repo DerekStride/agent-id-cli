@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   rust:
-    name: Rust
+    name: Rust (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [filesystem, sqlite, standalone]
     runs-on: ubuntu-latest
 
     steps:
@@ -34,8 +38,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run tests
-        run: cargo test --all --locked --verbose
+      - name: Run registry and CLI specs
+        if: matrix.suite != 'standalone'
+        run: |
+          cargo test --all --locked 'specs::${{ matrix.suite }}::' | tee specs.log
+          grep -q 'registry::specs::${{ matrix.suite }}::behavior::' specs.log
+          grep -q '^test specs::${{ matrix.suite }}::behavior::' specs.log
+        shell: bash
+
+      - name: Run standalone tests
+        if: matrix.suite == 'standalone'
+        run: cargo test --all --locked -- --skip specs::
 
   extension:
     name: OMP and Pi extensions
