@@ -113,6 +113,15 @@ impl Registry {
     }
 
     pub fn selected(backend: Backend) -> Result<Self> {
+        Self::configured(backend, None)
+    }
+
+    pub(crate) fn configured(backend: Backend, path: Option<PathBuf>) -> Result<Self> {
+        if let (Backend::Sqlite, Some(path)) = (backend, path) {
+            return Ok(Self {
+                backend: std::sync::Arc::new(storage::Sqlite(path)),
+            });
+        }
         let root = if let Some(path) = env::var_os("AGENT_ID_HOME") {
             PathBuf::from(path)
         } else if let Some(path) = env::var_os("XDG_DATA_HOME") {
@@ -124,7 +133,7 @@ impl Registry {
         match backend {
             Backend::Filesystem => Ok(Self::new(root)),
             Backend::Sqlite => Ok(Self {
-                backend: std::sync::Arc::new(storage::Sqlite(root)),
+                backend: std::sync::Arc::new(storage::Sqlite(root.join("registry.sqlite3"))),
             }),
             Backend::Http => bail!("HTTP backend not implemented"),
         }
@@ -155,17 +164,16 @@ impl Registry {
     }
 }
 
-pub fn execute_register(args: &RegisterArgs, backend: Backend) -> Result<()> {
+pub fn execute_register(args: &RegisterArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(args.explicit_session())?;
     let realm = resolve_realm(args.realm.as_deref())?;
-    let assignment =
-        Registry::selected(backend)?.register(&session_id, args.family.as_deref(), &realm)?;
+    let assignment = registry.register(&session_id, args.family.as_deref(), &realm)?;
     print_assignment(&assignment, args.json)
 }
 
-pub fn execute_lookup(args: &LookupArgs, backend: Backend) -> Result<()> {
+pub fn execute_lookup(args: &LookupArgs, registry: &Registry) -> Result<()> {
     let input = resolve_session(args.explicit_input())?;
-    let assignment = Registry::selected(backend)?.lookup(&input)?;
+    let assignment = registry.lookup(&input)?;
     if args.json {
         print_assignment_with_runtime(assignment, true)
     } else {
@@ -174,13 +182,13 @@ pub fn execute_lookup(args: &LookupArgs, backend: Backend) -> Result<()> {
     }
 }
 
-pub fn execute_current(args: &CurrentArgs, backend: Backend) -> Result<()> {
+pub fn execute_current(args: &CurrentArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(None)?;
-    let assignment = Registry::selected(backend)?.lookup(&session_id)?;
+    let assignment = registry.lookup(&session_id)?;
     print_assignment_with_runtime(assignment, args.json)
 }
 
-pub fn execute_annotate(args: &AnnotateArgs, backend: Backend) -> Result<()> {
+pub fn execute_annotate(args: &AnnotateArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(args.explicit_session())?;
     let update = ActivityUpdate {
         summary: args.summary.clone(),
@@ -192,12 +200,12 @@ pub fn execute_annotate(args: &AnnotateArgs, backend: Backend) -> Result<()> {
         extensions: parse_extension_updates(&args.extensions)?,
         clear_extensions: parse_extension_owners(&args.clear_extensions)?,
     };
-    let assignment = Registry::selected(backend)?.annotate(&session_id, update)?;
+    let assignment = registry.annotate(&session_id, update)?;
     print_assignment(&assignment, args.json)
 }
 
-pub fn execute_discover(args: &DiscoverArgs, backend: Backend) -> Result<()> {
-    let assignments = Registry::selected(backend)?.discover(args.recent, args.realm.as_deref())?;
+pub fn execute_discover(args: &DiscoverArgs, registry: &Registry) -> Result<()> {
+    let assignments = registry.discover(args.recent, args.realm.as_deref())?;
     let records =
         crate::herdr::augment_discovery(assignments, args.all, args.herdr_session.as_deref());
     let mut records = crate::rex::augment_discovery(records, args.all);
@@ -248,11 +256,11 @@ pub fn execute_discover(args: &DiscoverArgs, backend: Backend) -> Result<()> {
     Ok(())
 }
 
-pub fn execute_prune(args: &PruneArgs, backend: Backend) -> Result<()> {
+pub fn execute_prune(args: &PruneArgs, registry: &Registry) -> Result<()> {
     let cutoff = DateTime::parse_from_rfc3339(&args.before)
         .with_context(|| format!("parse --before timestamp {}", args.before))?
         .with_timezone(&Utc);
-    let report = Registry::selected(backend)?.prune(cutoff, args.dry_run)?;
+    let report = registry.prune(cutoff, args.dry_run)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -309,11 +317,9 @@ fn resolve_realm(explicit: Option<&str>) -> Result<String> {
         }
     }
 
-    let home = home_dir()?;
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let realm_path = config_home.join("agent-id/realm");
+    let realm_path = crate::config::directory()
+        .context("set XDG_CONFIG_HOME or HOME for realm configuration")?
+        .join("realm");
 
     if realm_path.is_file() {
         let value = fs::read_to_string(&realm_path)

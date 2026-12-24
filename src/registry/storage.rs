@@ -89,55 +89,134 @@ impl Local for Sqlite {
         write: bool,
         operation: impl FnOnce(&dyn Store) -> Result<T>,
     ) -> Result<T> {
-        let root = &self.0;
-        fs::create_dir_all(root)?;
-        let path = root.join("registry.sqlite3");
-        let mut db = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
-        db.busy_timeout(std::time::Duration::from_secs(15))?;
-        // Reserve the writer slot before first use. Another process may
-        // initialize between this hint and BEGIN, so check again under lock.
-        let initializing = fs::metadata(&path)?.len() == 0;
-        let tx = db.transaction_with_behavior(if write || initializing {
+        let path = &std::path::absolute(&self.0)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Treat paths literally, including filenames beginning with "file:".
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        let mut db = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("open {}", path.display()))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        // Ordinary WAL readers must not queue behind another tool's writer.
+        let ready = {
+            let snapshot = db.transaction()?;
+            registry_ready(&snapshot, path)
+                .with_context(|| format!("validate {}", path.display()))?
+        };
+        if !ready {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A peer may have initialized the file while we waited.
+            if !registry_ready(&tx, path)? {
+                initialize(&tx).with_context(|| format!("initialize {}", path.display()))?;
+            }
+            tx.commit()?;
+        }
+        enable_wal(&db)?;
+        let tx = db.transaction_with_behavior(if write {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
         })?;
-        validate_or_initialize(&tx, &path)
-            .with_context(|| format!("validate {}", path.display()))?;
+        // A concurrent upgrade can occur between bootstrap and this snapshot.
+        check_version(component_version(&tx)?.context("missing Agent ID schema version")?)?;
         let result = operation(&*tx)?;
         tx.commit()?;
         Ok(result)
     }
 }
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGID");
-const SCHEMA_VERSION: i32 = 1;
+const APPLICATION_ID: i32 = 0x4147544C; // AGTL
+const SCHEMA_VERSION: i64 = 1;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn validate_or_initialize(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<()> {
-    // BEGIN IMMEDIATE can allocate a page in memory before the first commit.
-    // Check the file under the transaction lock, including for empty schemas.
-    if fs::metadata(path)?.len() == 0 {
-        tx.execute_batch(
-            "CREATE TABLE assignments (
-                session_id TEXT PRIMARY KEY NOT NULL,
-                slug TEXT UNIQUE NOT NULL,
-                record TEXT NOT NULL
-            )",
-        )?;
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        return Ok(());
-    }
-
+fn registry_ready(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<bool> {
     let id: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    if id != APPLICATION_ID {
-        bail!("not an Agent ID database");
+    let global_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // A new database can have an in-memory page under BEGIN IMMEDIATE.
+    // Only take ownership of a still-empty file under the writer lock.
+    if id == 0 && global_version == 0 && fs::metadata(path)?.len() == 0 {
+        return Ok(false);
+    } else if id != APPLICATION_ID || global_version != 0 {
+        bail!("not an agent-tools database; choose a new --sqlite-path or deliberately export and import data with compatible tools");
     }
-    let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+
+    let has_versions:bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_tools_schema_versions')",
+        [], |row| row.get(0))?;
+    if !has_versions {
+        return Ok(false);
+    }
+    match component_version(tx)? {
+        None => Ok(false),
+        Some(version) => {
+            check_version(version)?;
+            Ok(true)
+        }
+    }
+}
+
+fn initialize(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    if tx.query_row("PRAGMA application_id", [], |r| r.get::<_, i32>(0))? == 0 {
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_tools_schema_versions (
+        tool TEXT PRIMARY KEY NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 1)
+    )",
+    )?;
+
+    tx.execute_batch(
+        "CREATE TABLE agent_id_assignments (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            slug TEXT UNIQUE NOT NULL,
+            record TEXT NOT NULL
+        )",
+    )?;
+    tx.execute(
+        "INSERT INTO agent_tools_schema_versions(tool,version) VALUES ('agent-id',?1)",
+        [SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
+fn component_version(db: &Connection) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT version FROM agent_tools_schema_versions WHERE tool='agent-id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn check_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         bail!("unsupported Agent ID schema version {version} (expected {SCHEMA_VERSION})");
     }
     Ok(())
+}
+
+// Changing journal mode needs an exclusive lock outside the migration.
+// Competing first opens may get SQLITE_BUSY without invoking the busy handler.
+fn enable_wal(db: &Connection) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => bail!("SQLite WAL required, got {mode}"),
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).context("enable SQLite WAL"),
+        }
+    }
 }
 
 struct Files<'a> {
@@ -257,7 +336,7 @@ fn decode(record: String) -> Result<Assignment> {
 impl Store for Connection {
     fn session(&self, id: &str) -> Result<Option<Assignment>> {
         self.query_row(
-            "SELECT record FROM assignments WHERE session_id=?1",
+            "SELECT record FROM agent_id_assignments WHERE session_id=?1",
             [id],
             |row| row.get(0),
         )
@@ -268,7 +347,7 @@ impl Store for Connection {
 
     fn by_slug(&self, slug: &str) -> Result<Option<Assignment>> {
         self.query_row(
-            "SELECT record FROM assignments WHERE slug=?1",
+            "SELECT record FROM agent_id_assignments WHERE slug=?1",
             [slug],
             |row| row.get(0),
         )
@@ -278,7 +357,7 @@ impl Store for Connection {
     }
 
     fn all(&self) -> Result<Vec<Assignment>> {
-        let mut query = self.prepare("SELECT record FROM assignments")?;
+        let mut query = self.prepare("SELECT record FROM agent_id_assignments")?;
         let rows = query.query_map([], |row| row.get(0))?;
         rows.map(|row| decode(row?)).collect()
     }
@@ -286,7 +365,7 @@ impl Store for Connection {
     fn insert(&self, a: &Assignment) -> Result<bool> {
         let record = serde_json::to_string(&persisted_assignment(a))?;
         let inserted = self.execute(
-            "INSERT INTO assignments(session_id, slug, record)
+            "INSERT INTO agent_id_assignments(session_id, slug, record)
              VALUES (?1, ?2, ?3) ON CONFLICT(slug) DO NOTHING",
             params![a.session_id, a.slug, record],
         )?;
@@ -296,7 +375,7 @@ impl Store for Connection {
     fn update(&self, a: &Assignment) -> Result<()> {
         let record = serde_json::to_string(&persisted_assignment(a))?;
         if self.execute(
-            "UPDATE assignments SET record=?1 WHERE session_id=?2 AND slug=?3",
+            "UPDATE agent_id_assignments SET record=?1 WHERE session_id=?2 AND slug=?3",
             params![record, a.session_id, a.slug],
         )? != 1
         {
@@ -307,7 +386,7 @@ impl Store for Connection {
 
     fn remove(&self, a: &Assignment, _: &mut Vec<String>) -> Result<Option<bool>> {
         if self.execute(
-            "DELETE FROM assignments WHERE session_id=?1 AND slug=?2",
+            "DELETE FROM agent_id_assignments WHERE session_id=?1 AND slug=?2",
             params![a.session_id, a.slug],
         )? != 1
         {

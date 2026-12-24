@@ -76,7 +76,20 @@ agent-id discover
 unset AGENT_ID_BACKEND
 ```
 
-The flag overrides the environment. SQLite uses `registry.sqlite3` under `$AGENT_ID_HOME` (by default `$XDG_DATA_HOME/agent-id` or `~/.local/share/agent-id`). Switching backends leaves each registry in place. They share the machine realm setting but do not import or synchronize identities. The same session can receive different names in each registry. HTTP is reserved and returns an error.
+For a persistent choice, create `$XDG_CONFIG_HOME/agent-id/config.toml` (default `~/.config/agent-id/config.toml`).
+
+```toml
+backend = "sqlite"
+
+[sqlite]
+path = "/absolute/path/agent-tools.sqlite3"
+```
+
+Flags (`--backend`, `--sqlite-path`) override the corresponding environment variables (`AGENT_ID_BACKEND`, `AGENT_ID_SQLITE_PATH`), then the config file, then defaults. Relative filenames in TOML resolve from the config directory. Flags and environment variables use the current working directory. A path alone keeps the default filesystem backend. HTTP is reserved and returns an error.
+
+Without an explicit path, SQLite uses `registry.sqlite3` under `$AGENT_ID_HOME` (by default `$XDG_DATA_HOME/agent-id` or `~/.local/share/agent-id`). To share a database with SQ, Agent Mail or Agent Question, set the same filename in each tool. Each manages its own records. Use a local disk on one machine. WAL supports concurrent processes with one writer at a time.
+
+Switching stores leaves their data in place. The machine realm is shared, but the same session can receive different names in separate stores. Agent ID refuses foreign and older experimental databases. Choose a new file or deliberately transfer records using compatible tooling. There is no automatic migration.
 
 ## Origin and companion project
 

@@ -2,7 +2,8 @@ use crate::activity::ActivityStateValue;
 
 use clap::{Args, Command, CommandFactory, Parser, Subcommand};
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Backend {
     #[default]
     Filesystem,
@@ -19,14 +20,11 @@ pub enum Backend {
 )]
 pub struct Cli {
     /// Select the identity registry
-    #[arg(
-        long,
-        global = true,
-        value_enum,
-        env = "AGENT_ID_BACKEND",
-        default_value = "filesystem"
-    )]
-    pub backend: Backend,
+    #[arg(long, global = true, value_enum, env = "AGENT_ID_BACKEND")]
+    pub backend: Option<Backend>,
+    /// Exact SQLite database filename (only used with the sqlite backend)
+    #[arg(long, global = true, env = "AGENT_ID_SQLITE_PATH")]
+    pub sqlite_path: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }

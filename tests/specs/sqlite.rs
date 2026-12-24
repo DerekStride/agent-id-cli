@@ -18,7 +18,7 @@ fn db(root: &TempDir) -> rusqlite::Connection {
 fn persisted_record(root: &TempDir, session: &str) -> String {
     db(root)
         .query_row(
-            "SELECT record FROM assignments WHERE session_id=?1",
+            "SELECT record FROM agent_id_assignments WHERE session_id=?1",
             [session],
             |row| row.get(0),
         )
@@ -32,7 +32,7 @@ fn replace_legacy_record(root: &TempDir, persisted: &Value) {
     .unwrap();
     assert_eq!(
         conn.execute(
-            "UPDATE assignments SET record=?1 WHERE session_id='legacy-state'",
+            "UPDATE agent_id_assignments SET record=?1 WHERE session_id='legacy-state'",
             [persisted.to_string()]
         )
         .unwrap(),
@@ -43,7 +43,7 @@ fn assert_released(root: &TempDir, slug: &str) {
     assert_eq!(
         db(root)
             .query_row(
-                "SELECT count(*) FROM assignments WHERE slug=?1",
+                "SELECT count(*) FROM agent_id_assignments WHERE slug=?1",
                 [slug],
                 |row| row.get::<_, i64>(0)
             )
@@ -53,6 +53,8 @@ fn assert_released(root: &TempDir, slug: &str) {
 }
 fn claim_count(root: &TempDir) -> usize {
     db(root)
-        .query_row("SELECT count(*) FROM assignments", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM agent_id_assignments", [], |row| {
+            row.get(0)
+        })
         .unwrap()
 }
