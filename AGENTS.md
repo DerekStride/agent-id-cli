@@ -116,6 +116,18 @@ After completed turns, the extension can derive up to three successful summaries
 
 Keep the CLI host-neutral: `AGENT_ID_SESSION_ID` is the integration point. Do not add `PI_*`, `OMP_*`, or other host-specific identity fallbacks to the Rust CLI; adapters translate host identity into that variable.
 
+### Registry and CLI specifications
+
+Run `cargo test --all --locked` for both backends and standalone tests. CI partitions that suite with these commands:
+
+```bash
+cargo test --all --locked 'specs::filesystem::'
+cargo test --all --locked 'specs::sqlite::'
+cargo test --all --locked -- --skip specs::
+```
+
+Write shared domain examples in `src/registry/specs/behavior.rs` and CLI examples in `tests/specs/behavior.rs`. Rust loads each file under both backend modules. Each test owns a temporary directory. The CLI fixtures explicitly select the backend for the compiled binary and inspect its persisted records. Keep storage details in the sibling fixture modules. The standalone run covers selectors, default behavior, isolation, filesystem layout and locks, SQLite validation, and backend-independent helpers. The OMP and Pi suites use a fake binary and run once in a separate job.
+
 ### Tests and manifests
 
 Maintain both host suites together. `extensions/agent-id.test.ts` runs under Bun and exercises OMP's event names, returned input replacements, `willContinue`, and the `@tiny`/`@smol` completion path (mocking `@oh-my-pi/pi-ai`). `extensions/agent-id.pi.test.ts` runs under the Node test runner and exercises Pi's `session_start` reasons, `session_before_fork`, `agent_settled`, shutdown reasons, in-place mutation, and `ctx.model` + `modelRegistry.complete`. Both suites use the same fake `agent-id` binary fixture; duplicated fixtures are intentional. When changing shared behavior, add matching assertions to both suites, and test lifecycle differences with each host's real event names.
@@ -146,7 +158,11 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-Session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
+The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment. HTTP fails before realm creation or registry access with `HTTP backend not implemented`.
+
+`Registry` exposes registration, lookup, annotation, discovery and pruning. Local stores use the same persisted assignment format. The filesystem uses a shared reader or exclusive writer lock on `.registry.lock` from first use. Reads of missing or read-only legacy registries that cannot create this file reject the result if a cooperating writer created the lock during the read. The backend contract is `Operations`. Transaction closures and record access stay private to local storage. By default SQLite stores records in `registry.sqlite3` under the registry root, with one row per session and a unique realm-qualified slug. Immediate write transactions cover allocation and read-modify-write updates. Discovery and prune scan local assignments. Each backend has independent claims and records. Only zero-byte files receive the agent-tools application ID `0x4147544C` (AGTL). Global `user_version` stays zero. Under BEGIN IMMEDIATE, Agent ID creates `agent_id_assignments` and its `agent-id` version 1 row in `agent_tools_schema_versions(tool, version)` together. Other components own their tables and version rows. Foreign and experimental databases are rejected before changing journal mode. Connections use a 15-second busy timeout, foreign keys and verified WAL on a local filesystem. No automatic migration runs. Live Herdr and Rex projections are added after reading the registry.
+
+Filesystem session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
 
 Realm resolution order is `--realm`, `AGENT_REALM` for tests or overrides, then `$XDG_CONFIG_HOME/agent-id/realm` with `$HOME/.config/agent-id/realm` as fallback. If no configuration exists, registration selects a realm and persists it for future sessions on the machine.
 

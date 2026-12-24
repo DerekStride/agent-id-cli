@@ -13,6 +13,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod storage;
+use crate::cli::Backend;
+
 use crate::{
     activity::{ActivityState, ActivityStateValue},
     cli::{AnnotateArgs, CurrentArgs, DiscoverArgs, LookupArgs, PruneArgs, RegisterArgs},
@@ -79,13 +82,46 @@ pub struct PruneReport {
     pub errors: Vec<String>,
 }
 
+/// Each call is one backend operation. Registration must claim both session
+/// and slug atomically, and mutations must serialize read-modify-write.
+trait Operations: std::fmt::Debug + Send + Sync {
+    fn register(
+        &self,
+        session_id: &str,
+        family_name: Option<&str>,
+        realm: &str,
+    ) -> Result<Assignment>;
+    fn lookup(&self, input: &str) -> Result<Assignment>;
+    fn annotate(&self, session_id: &str, update: ActivityUpdate) -> Result<Assignment>;
+    fn discover(&self, recent_hours: Option<i64>, realm: Option<&str>) -> Result<Vec<Assignment>>;
+    fn prune(&self, cutoff: DateTime<Utc>, dry_run: bool) -> Result<PruneReport>;
+}
 #[derive(Debug, Clone)]
 pub struct Registry {
-    root: PathBuf,
+    backend: std::sync::Arc<dyn Operations>,
 }
 
 impl Registry {
     pub fn from_env() -> Result<Self> {
+        Self::selected(Backend::Filesystem)
+    }
+
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            backend: std::sync::Arc::new(storage::Filesystem(root)),
+        }
+    }
+
+    pub fn selected(backend: Backend) -> Result<Self> {
+        Self::configured(backend, None)
+    }
+
+    pub(crate) fn configured(backend: Backend, path: Option<PathBuf>) -> Result<Self> {
+        if let (Backend::Sqlite, Some(path)) = (backend, path) {
+            return Ok(Self {
+                backend: std::sync::Arc::new(storage::Sqlite(path)),
+            });
+        }
         let root = if let Some(path) = env::var_os("AGENT_ID_HOME") {
             PathBuf::from(path)
         } else if let Some(path) = env::var_os("XDG_DATA_HOME") {
@@ -94,361 +130,50 @@ impl Registry {
             home_dir()?.join(".local/share/agent-id")
         };
 
-        Ok(Self::new(root))
+        match backend {
+            Backend::Filesystem => Ok(Self::new(root)),
+            Backend::Sqlite => Ok(Self {
+                backend: std::sync::Arc::new(storage::Sqlite(root.join("registry.sqlite3"))),
+            }),
+            Backend::Http => bail!("HTTP backend not implemented"),
+        }
     }
-
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
     pub fn register(
         &self,
         session_id: &str,
         family_name: Option<&str>,
         realm: &str,
     ) -> Result<Assignment> {
-        let session_id = validate_session_id(session_id)?;
-        let session_path = self.session_path(&session_id);
-        if session_path.exists() {
-            let mut existing = read_assignment(&session_path)
-                .with_context(|| format!("read existing assignment {}", session_path.display()))?;
-            existing.updated_at = Utc::now();
-            replace_assignment(&session_path, &existing)?;
-            return Ok(existing);
-        }
-
-        let realm = normalize_component(realm, "realm")?;
-        let requested_family = family_name
-            .map(|value| normalize_component(value, "family name"))
-            .transpose()?;
-        let first_names = names::first_names();
-        let family_names = names::family_names();
-        if first_names.is_empty() || family_names.is_empty() {
-            bail!("name lists are empty");
-        }
-
-        fs::create_dir_all(self.root.join("by-session"))
-            .with_context(|| format!("create {}", self.root.display()))?;
-        fs::create_dir_all(self.root.join("by-name"))
-            .with_context(|| format!("create {}", self.root.display()))?;
-
-        for attempt in 0..100_000_u64 {
-            let (first, family) = candidate(
-                &session_id,
-                attempt,
-                &first_names,
-                &family_names,
-                requested_family.as_deref(),
-            );
-            if first == family {
-                continue;
-            }
-
-            let first_name = title_word(first);
-            let family_name = title_word(&family);
-
-            let name = format!("{first_name} {family_name} of {realm}");
-            let slug = slug(&first_name, &family_name, &realm);
-            let claim_path = self.root.join("by-name").join(&slug);
-
-            match claim_name(&claim_path, &session_id)? {
-                Claim::Owned => {}
-                Claim::Claimed => {}
-                Claim::Other => continue,
-            }
-
-            let now = Utc::now();
-            let assignment = Assignment {
-                version: 1,
-                session_id: session_id.clone(),
-                name,
-                slug,
-                first_name,
-                family_name,
-                realm: realm.clone(),
-                state: ActivityState::unknown(now),
-                cwd: None,
-                summary: None,
-                extensions: BTreeMap::new(),
-                created_at: now,
-                updated_at: now,
-            };
-            write_assignment(&session_path, &assignment)?;
-            return Ok(assignment);
-        }
-
-        bail!("exhausted available names for realm {realm}")
+        self.backend.register(session_id, family_name, realm)
     }
-
     pub fn lookup(&self, input: &str) -> Result<Assignment> {
-        let input = require_nonempty(input, "lookup identifier")?;
-        if let Ok(session_id) = validate_session_id(&input) {
-            let session_path = self.session_path(&session_id);
-            if session_path.exists() {
-                return self.lookup_session(&session_id);
-            }
-        }
-
-        for slug in lookup_slugs(&input) {
-            let claim_path = self.root.join("by-name").join(&slug);
-            if !claim_path.is_file() {
-                continue;
-            }
-
-            let session_id = require_nonempty(
-                &fs::read_to_string(&claim_path)
-                    .with_context(|| format!("read name claim {}", claim_path.display()))?,
-                "claimed session ID",
-            )?;
-            return self
-                .lookup_session(&session_id)
-                .with_context(|| format!("resolve name claim {slug}"));
-        }
-
-        bail!(
-            "no identity found for '{input}'; lookup accepts a session ID, canonical name, or slug"
-        )
+        self.backend.lookup(input)
     }
-
-    fn lookup_session(&self, session_id: &str) -> Result<Assignment> {
-        let session_id = validate_session_id(session_id)?;
-        let path = self.session_path(&session_id);
-        if !path.exists() {
-            bail!(
-                "no identity registered for session {session_id}; run `agent-id register {session_id}`"
-            );
-        }
-
-        let assignment = read_assignment(&path)
-            .with_context(|| format!("read assignment for session {session_id}"))?;
-        if assignment.session_id != session_id {
-            bail!("identity registry entry does not belong to session {session_id}");
-        }
-        Ok(assignment)
-    }
-
     pub fn annotate(&self, session_id: &str, update: ActivityUpdate) -> Result<Assignment> {
-        let session_id = validate_session_id(session_id)?;
-        if update.summary.is_none()
-            && !update.clear_summary
-            && update.state.is_none()
-            && !update.clear_state
-            && update.cwd.is_none()
-            && !update.clear_cwd
-            && update.extensions.is_empty()
-            && update.clear_extensions.is_empty()
-        {
-            bail!("pass at least one activity update");
-        }
-        if update.summary.is_some() && update.clear_summary {
-            bail!("summary and clear_summary are mutually exclusive");
-        }
-        if update.state.is_some() && update.clear_state {
-            bail!("state and clear_state are mutually exclusive");
-        }
-        if update.cwd.is_some() && update.clear_cwd {
-            bail!("cwd and clear_cwd are mutually exclusive");
-        }
-        if let Some(owner) = update
-            .extensions
-            .keys()
-            .find(|owner| update.clear_extensions.contains(*owner))
-        {
-            bail!("extension {owner} cannot be set and cleared together");
-        }
-
-        let mut assignment = self.lookup_session(&session_id)?;
-        let summary = update
-            .summary
-            .as_deref()
-            .map(normalize_summary)
-            .transpose()?;
-        let cwd = update.cwd.as_deref().map(normalize_cwd).transpose()?;
-        let now = Utc::now();
-        if update.summary.is_some() {
-            assignment.summary = summary.map(|text| ActivitySummary {
-                text,
-                updated_at: now,
-            });
-        } else if update.clear_summary {
-            assignment.summary = None;
-        }
-        if update.cwd.is_some() {
-            assignment.cwd = cwd;
-        } else if update.clear_cwd {
-            assignment.cwd = None;
-        }
-        for (owner, data) in update.extensions {
-            assignment.extensions.insert(
-                owner,
-                ExtensionMetadata {
-                    data,
-                    updated_at: now,
-                },
-            );
-        }
-        for owner in update.clear_extensions {
-            assignment.extensions.remove(&owner);
-        }
-        if let Some(value) = update.state {
-            set_omp_activity_state(&mut assignment.extensions, value, now);
-        } else if update.clear_state {
-            clear_omp_activity_state(&mut assignment.extensions, now);
-        }
-        normalize_omp_activity_state(&mut assignment.extensions, now);
-        assignment.updated_at = now;
-        assignment.state = materialize_omp_activity_state(&assignment.extensions, now);
-        replace_assignment(&self.session_path(&session_id), &assignment)?;
-        Ok(assignment)
+        self.backend.annotate(session_id, update)
     }
-
     pub fn discover(
         &self,
         recent_hours: Option<i64>,
         realm: Option<&str>,
     ) -> Result<Vec<Assignment>> {
-        if recent_hours.is_some_and(|hours| hours < 0) {
-            bail!("--recent must be non-negative");
-        }
-        let realm = realm
-            .map(|value| normalize_component(value, "realm"))
-            .transpose()?;
-        let cutoff = recent_hours.map(|hours| Utc::now() - Duration::hours(hours));
-        let path = self.root.join("by-session");
-        let entries = match fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-        };
-        let mut assignments = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let assignment = read_assignment(&path)
-                .with_context(|| format!("read assignment {}", path.display()))?;
-            if realm
-                .as_deref()
-                .is_some_and(|value| value != assignment.realm)
-            {
-                continue;
-            }
-            if cutoff.is_some_and(|value| assignment.updated_at < value) {
-                continue;
-            }
-            assignments.push(assignment);
-        }
-        assignments.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        Ok(assignments)
+        self.backend.discover(recent_hours, realm)
     }
-
     pub fn prune(&self, cutoff: DateTime<Utc>, dry_run: bool) -> Result<PruneReport> {
-        let path = self.root.join("by-session");
-        let entries = match fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PruneReport {
-                    cutoff,
-                    dry_run,
-                    candidates: Vec::new(),
-                    removed: Vec::new(),
-                    errors: Vec::new(),
-                })
-            }
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-        };
-        let mut candidates = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let assignment = read_assignment(&path)
-                .with_context(|| format!("read assignment {}", path.display()))?;
-            if assignment.updated_at < cutoff {
-                candidates.push(assignment);
-            }
-        }
-        candidates.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
-        let mut report = PruneReport {
-            cutoff,
-            dry_run,
-            candidates,
-            removed: Vec::new(),
-            errors: Vec::new(),
-        };
-        if dry_run {
-            return Ok(report);
-        }
-
-        for assignment in &report.candidates {
-            let session_path = self.session_path(&assignment.session_id);
-            if let Err(error) = fs::remove_file(&session_path) {
-                report
-                    .errors
-                    .push(format!("remove {}: {error}", session_path.display()));
-                continue;
-            }
-
-            let claim_path = self.root.join("by-name").join(&assignment.slug);
-            let claim_removed = match fs::read_to_string(&claim_path) {
-                Ok(owner) if owner.trim() == assignment.session_id => {
-                    if let Err(error) = fs::remove_file(&claim_path) {
-                        report.errors.push(format!(
-                            "remove name claim {}: {error}",
-                            claim_path.display()
-                        ));
-                        false
-                    } else {
-                        true
-                    }
-                }
-                Ok(owner) => {
-                    report.errors.push(format!(
-                        "name claim {} belongs to {}, not {}",
-                        claim_path.display(),
-                        owner.trim(),
-                        assignment.session_id
-                    ));
-                    false
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    report
-                        .errors
-                        .push(format!("read name claim {}: {error}", claim_path.display()));
-                    false
-                }
-            };
-            report.removed.push(PrunedIdentity {
-                session_id: assignment.session_id.clone(),
-                name: assignment.name.clone(),
-                slug: assignment.slug.clone(),
-                updated_at: assignment.updated_at,
-                claim_removed,
-            });
-        }
-        Ok(report)
-    }
-
-    fn session_path(&self, session_id: &str) -> PathBuf {
-        self.root
-            .join("by-session")
-            .join(format!("{session_id}.json"))
+        self.backend.prune(cutoff, dry_run)
     }
 }
 
-pub fn execute_register(args: &RegisterArgs) -> Result<()> {
+pub fn execute_register(args: &RegisterArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(args.explicit_session())?;
     let realm = resolve_realm(args.realm.as_deref())?;
-    let assignment = Registry::from_env()?.register(&session_id, args.family.as_deref(), &realm)?;
+    let assignment = registry.register(&session_id, args.family.as_deref(), &realm)?;
     print_assignment(&assignment, args.json)
 }
 
-pub fn execute_lookup(args: &LookupArgs) -> Result<()> {
+pub fn execute_lookup(args: &LookupArgs, registry: &Registry) -> Result<()> {
     let input = resolve_session(args.explicit_input())?;
-    let assignment = Registry::from_env()?.lookup(&input)?;
+    let assignment = registry.lookup(&input)?;
     if args.json {
         print_assignment_with_runtime(assignment, true)
     } else {
@@ -457,13 +182,13 @@ pub fn execute_lookup(args: &LookupArgs) -> Result<()> {
     }
 }
 
-pub fn execute_current(args: &CurrentArgs) -> Result<()> {
+pub fn execute_current(args: &CurrentArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(None)?;
-    let assignment = Registry::from_env()?.lookup(&session_id)?;
+    let assignment = registry.lookup(&session_id)?;
     print_assignment_with_runtime(assignment, args.json)
 }
 
-pub fn execute_annotate(args: &AnnotateArgs) -> Result<()> {
+pub fn execute_annotate(args: &AnnotateArgs, registry: &Registry) -> Result<()> {
     let session_id = resolve_session(args.explicit_session())?;
     let update = ActivityUpdate {
         summary: args.summary.clone(),
@@ -475,12 +200,12 @@ pub fn execute_annotate(args: &AnnotateArgs) -> Result<()> {
         extensions: parse_extension_updates(&args.extensions)?,
         clear_extensions: parse_extension_owners(&args.clear_extensions)?,
     };
-    let assignment = Registry::from_env()?.annotate(&session_id, update)?;
+    let assignment = registry.annotate(&session_id, update)?;
     print_assignment(&assignment, args.json)
 }
 
-pub fn execute_discover(args: &DiscoverArgs) -> Result<()> {
-    let assignments = Registry::from_env()?.discover(args.recent, args.realm.as_deref())?;
+pub fn execute_discover(args: &DiscoverArgs, registry: &Registry) -> Result<()> {
+    let assignments = registry.discover(args.recent, args.realm.as_deref())?;
     let records =
         crate::herdr::augment_discovery(assignments, args.all, args.herdr_session.as_deref());
     let mut records = crate::rex::augment_discovery(records, args.all);
@@ -531,11 +256,11 @@ pub fn execute_discover(args: &DiscoverArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn execute_prune(args: &PruneArgs) -> Result<()> {
+pub fn execute_prune(args: &PruneArgs, registry: &Registry) -> Result<()> {
     let cutoff = DateTime::parse_from_rfc3339(&args.before)
         .with_context(|| format!("parse --before timestamp {}", args.before))?
         .with_timezone(&Utc);
-    let report = Registry::from_env()?.prune(cutoff, args.dry_run)?;
+    let report = registry.prune(cutoff, args.dry_run)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -592,11 +317,9 @@ fn resolve_realm(explicit: Option<&str>) -> Result<String> {
         }
     }
 
-    let home = home_dir()?;
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let realm_path = config_home.join("agent-id/realm");
+    let realm_path = crate::config::directory()
+        .context("set XDG_CONFIG_HOME or HOME for realm configuration")?
+        .join("realm");
 
     if realm_path.is_file() {
         let value = fs::read_to_string(&realm_path)
@@ -1161,28 +884,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_identity_has_canonical_parts() {
-        let registry = Registry::new(tempfile::tempdir().unwrap().path().to_path_buf());
-        let assignment = registry
-            .register("session-1", Some("Oak"), "Darkwood")
-            .unwrap();
-
-        assert_eq!(assignment.family_name, "Oak");
-        assert_eq!(assignment.realm, "Darkwood");
-        assert_eq!(
-            assignment.slug,
-            format!(
-                "{}-oak-darkwood",
-                assignment.first_name.to_ascii_lowercase()
-            )
-        );
-        assert_eq!(
-            assignment.name,
-            format!("{} Oak of Darkwood", assignment.first_name)
-        );
-    }
-
-    #[test]
     fn session_id_is_the_registry_filename() {
         let root = tempfile::tempdir().unwrap();
         let registry = Registry::new(root.path().to_path_buf());
@@ -1194,27 +895,6 @@ mod tests {
             .path()
             .join("by-session/session-visible.json")
             .is_file());
-    }
-
-    #[test]
-    fn unsafe_session_ids_are_rejected() {
-        let registry = Registry::new(tempfile::tempdir().unwrap().path().to_path_buf());
-        let error = registry
-            .register("../escape", None, "Darkwood")
-            .unwrap_err();
-        assert!(error.to_string().contains("filename-safe"));
-    }
-
-    #[test]
-    fn lookup_accepts_session_name_and_slug() {
-        let registry = Registry::new(tempfile::tempdir().unwrap().path().to_path_buf());
-        let assignment = registry
-            .register("session-lookup", Some("Oak"), "Darkwood")
-            .unwrap();
-
-        assert_eq!(registry.lookup(&assignment.session_id).unwrap(), assignment);
-        assert_eq!(registry.lookup(&assignment.name).unwrap(), assignment);
-        assert_eq!(registry.lookup(&assignment.slug).unwrap(), assignment);
     }
 
     #[test]
@@ -1265,23 +945,10 @@ mod tests {
         assert!(normalize_summary(" \n\t ").is_err());
         assert!(normalize_summary(&"x".repeat(MAX_SUMMARY_CHARS + 1)).is_err());
     }
+}
 
-    #[test]
-    fn registering_a_session_updates_existing_identity() {
-        let registry = Registry::new(tempfile::tempdir().unwrap().path().to_path_buf());
-        let first = registry.register("session-1", None, "Darkwood").unwrap();
-        let second = registry.register("session-1", None, "Darkwood").unwrap();
-
-        assert_eq!(second.name, first.name);
-        assert_eq!(second.session_id, first.session_id);
-        assert_eq!(second.created_at, first.created_at);
-        assert!(second.updated_at >= first.updated_at);
-    }
-
-    #[test]
-    fn lookup_requires_a_registered_session() {
-        let registry = Registry::new(tempfile::tempdir().unwrap().path().to_path_buf());
-        let error = registry.lookup("missing").unwrap_err();
-        assert!(error.to_string().contains("no identity found"));
-    }
+#[cfg(test)]
+mod specs {
+    mod filesystem;
+    mod sqlite;
 }
