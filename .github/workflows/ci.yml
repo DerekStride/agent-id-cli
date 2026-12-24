@@ -48,7 +48,7 @@ jobs:
 
       - name: Run standalone tests
         if: matrix.suite == 'standalone'
-        run: cargo test --all --locked -- --skip specs::
+        run: cargo test --all --locked -- --skip "specs::"
 
   extension:
     name: OMP and Pi extensions
